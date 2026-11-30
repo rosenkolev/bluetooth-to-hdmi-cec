@@ -1,0 +1,16 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "check",
+      "detail": "format, lint and test (in WSL on Windows)",
+      "type": "shell",
+      "command": "cargo fmt && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace",
+      "windows": {
+        "command": "wsl.exe -e bash -lc 'cargo fmt && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace'"
+      },
+      "problemMatcher": ["$rustc"],
+      "group": { "kind": "test", "isDefault": true }
+    }
+  ]
+}

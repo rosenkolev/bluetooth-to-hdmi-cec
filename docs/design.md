@@ -17,7 +17,7 @@ bluetooth-to-hdmi-cec runs on a Linux board with an HDMI port. It is a **device 
 The gateway has **no rules of its own** about other services. Consumers own their intent:
 
 | Consumer | Example |
-|---|---|
+| --- | --- |
 | [bluetooth-to-speaker](https://github.com/rosenkolev/bluetooth-to-speaker) | "When a phone starts playing, turn the receiver on and select this board. When idle for 30 s, put everything back." "TV remote pause pauses me." "TV volume keys change my volume." |
 | Home Assistant | "When the TV turns off, turn the lights off." "Red key on the TV remote runs the movie scene." |
 | Phone (Bluetooth) | Phone keys move the TV menu. |
@@ -32,7 +32,7 @@ No existing tool covers "change, then restore the previous state": Home Assistan
 All three must work, not just one:
 
 | Setup | Speaker audio reaches the receiver through | CEC can |
-|---|---|---|
+| --- | --- | --- |
 | A. One board, HDMI audio | The same HDMI cable that carries CEC | Turn the receiver on and select the board without touching the TV (8.5) |
 | B. One board, USB DAC or analog jack | An analog or optical input on the receiver | Turn the receiver on. Selecting the input works only on some receivers (8.5). With no CEC receiver at all, the board can act as the audio system so TV volume keys reach the speaker (8.6). |
 | C. Two boards | Speaker on board Y, gateway on board X | Turn on, switch to a learned HDMI source, or as in B |
@@ -66,19 +66,21 @@ Generic on purpose: nothing in it is specific to CEC or to the speaker. A later 
 Discovery has its own root, so it never collides with other apps' topics (for example `zigbee2mqtt/bridge/info` would match a `+/+/info` pattern):
 
 | Topic | Retained | Content |
-|---|---|---|
+| --- | --- | --- |
 | `peerlink/<node>` | yes | `info` of every peer, gateways and consumers |
 
 Data topics live under the app's own base, `<app>/<node>/`, for example `bluetooth-to-hdmi-cec/bt2cec_ab12cd34/`:
 
 | Topic | Retained | QoS | Direction | Content |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | `availability` | yes | 1 | out | `online`, last will `offline` |
 | `devices` | yes | 1 | out | Catalog: devices, names, capabilities. Changes rarely. |
 | `state` | yes | 1 | out | Live values: power, source, volume, online. Changes often. |
 | `event` | no | 1 | out | Things that happened |
 | `cmd` | no | 1 | in | Commands, from anyone |
 | `reply/<from>` | no | 1 | out | Replies to the sender named `<from>` |
+| `key/<device>` | no | 0 | out | Remote key presses as `{"event_type":"<key>"}` for the Home Assistant event entities |
+| `ha/<device>/<field>` | no | 0 | in | Plain values from Home Assistant entities (for example `on`), turned into `apply` commands from `homeassistant` |
 
 **Discovery:** subscribe to `peerlink/+`. A retained `info` plus `availability` = `online` means the peer is there. When a peer dies, the broker publishes its last will and everyone sees `offline` at once.
 
@@ -124,7 +126,7 @@ Data topics live under the app's own base, `<app>/<node>/`, for example `bluetoo
 Published only when something structural changes: a device is first seen, renamed, or a capability is added or removed. Never on a power or volume change.
 
 | Field | Meaning |
-|---|---|
+| --- | --- |
 | `id` | Stable device id (section 4). Never changes and is never reused. |
 | `name` | User's name for the device, else its OSD name |
 | `kind` | `bus`, `tv`, `audio_system`, `playback`, `recorder`, `tuner` |
@@ -136,7 +138,7 @@ The `bus` device is not a real device. It holds what belongs to the whole HDMI b
 Capabilities. The capability name is also the field name used in commands (3.6):
 
 | Capability | On | Command values | Restorable in a session |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `power` | real devices | `"on"`, `"standby"`, `"toggle"` | yes |
 | `source` | `bus` | an option id: `tv` (the TV's own tuner or apps), `board`, or `hdmi:<physical address>` | yes |
 | `audio_input` | audio system | a learned option id (8.5) | yes |
@@ -176,7 +178,7 @@ All values use the same words as commands: `power` is `"on"`, `"standby"` or `"t
 Every message on `cmd` has the same envelope:
 
 | Field | Required | Meaning |
-|---|---|---|
+| --- | --- | --- |
 | `id` | yes | Chosen by the sender, copied into the reply, used to drop repeats |
 | `from` | yes | The sender's node, `[a-z0-9_-]{1,64}`. Replies go to `reply/<from>`; becomes `origin` in events. |
 | `action` | yes | `apply`, `session.start`, `session.end`, `learn_input`, `rescan` |
@@ -277,10 +279,10 @@ Rules:
 Home Assistant automations refer to entity ids. They must keep working when the board loses power, the gateway restarts, the TV is unplugged, or a device moves to another HDMI port.
 
 | Level | Id | Where it comes from | Changes when |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | Gateway | `node` = `bt2cec_<first 8 chars of uid>` | `uid` created once and stored in `/data/uid`. `GATEWAY_ID` overrides it, so a reinstall with an empty `/data` can keep the old id. | Never, unless `/data` is lost and no override is set |
 | Device | `tv`, `audio` for the fixed CEC roles (logical address 0 and 5); `<kind>_<4-hex fingerprint>` for others | Fingerprint of vendor id + OSD name + kind. Physical address is only a tie-breaker. Stored in `/data/devices.json` the first time a device is seen. | Never. A device that comes back with the same fingerprint gets its old id, even on another port or logical address. |
-| HA entity | `unique_id` = `<uid>_<device id>_<capability>` | Fixed. HA creates the `entity_id` from it once and keeps it. | Never. Renaming a device in the gateway UI changes the friendly name only. |
+| HA entity | `unique_id` = `<node>_<device id>_<capability>` | Fixed. HA creates the `entity_id` from it once and keeps it. | Never. Renaming a device in the gateway UI changes the friendly name only. |
 
 - Devices are **never removed automatically**. A device that is unplugged, or a TV that cuts power, shows as `online: false` and its HA entities show "unavailable" (HA availability is read from `state`). When it answers again, the same entities come back to life.
 - Capabilities are not removed when a device does not answer (7.3), so entities do not disappear while a receiver is in standby.
@@ -316,12 +318,12 @@ The runtime is single-threaded, so nothing may block it, and nothing may wait in
 - The CEC reader **never waits** on anyone. It publishes to a `tokio::sync::broadcast` channel (a slow reader loses old events and logs it) and completes one-shot waiters. A waiter is keyed by `(logical address, expected opcode)`, for example "Report Power Status from address 5".
 - Each device has its own command queue (one task per device). Commands for one device run in order; different devices run in parallel. Confirmations of several fields are awaited in parallel, so `session.start` with three devices takes about as long as the slowest device, not the sum.
 - The transmit path keeps a minimum gap between frames to the same device (`min_gap_ms`, default 150, per vendor in section 10). Some TVs drop frames that come too fast.
-- State is owned by one task; others send it messages. No mutex is held across an `.await`.
+- Shared state sits behind short `std::sync::Mutex` locks that are never held across an `.await`.
 
 ### 5.3 Modules
 
 | Module | Role |
-|---|---|
+| --- | --- |
 | `main.rs` | Entry, drop root, load config, spawn tasks |
 | `app.rs` | Event broadcast, command channel, snapshot |
 | `config.rs` | `config.json` + env overrides, atomic save |
@@ -362,12 +364,12 @@ No libcec. The most common user complaints about CEC on a Pi come from libcec bu
 
 ### 7.1 The gateway's own role on the bus
 
-Configurable, because users ask for it: `cec.device_type` (`playback` default, `recorder`, `tuner`), `cec.logical_address` (auto by default), `cec.physical_address` (from EDID by default), `cec.osd_name` (board name by default).
+Configurable, because users ask for it: `cec.device_type` (`playback` default, `recorder`, `tuner`), `cec.physical_address` (from EDID by default), `cec.osd_name` (board name by default). The kernel picks a free logical address for the device type.
 
 The gateway opens the adapter as initiator and follower, so the kernel answers the core messages. It answers the rest the way a playback device must, or TVs show errors or refuse to list it:
 
 | Received | Answer |
-|---|---|
+| --- | --- |
 | Give OSD Name | Set OSD Name |
 | Give Device Power Status | Report Power Status: on |
 | Give Device Vendor ID | Feature Abort |
@@ -383,7 +385,7 @@ The gateway opens the adapter as initiator and follower, so the kernel answers t
 ### 7.2 Building the catalog
 
 | Step | CEC | Gives |
-|---|---|---|
+| --- | --- | --- |
 | Find devices | Poll logical addresses 0-14; Report Physical Address (0x84) as devices announce themselves | Device list, kind from the logical address |
 | Names | Give OSD Name (0x46), Give Device Vendor ID (0x8C) | Name, vendor, fingerprint (section 4) |
 | Baseline | From `kind`: TV gets `power`, `key`, `remote`; audio system gets `power`, `volume`, `system_audio` | `assumed` |
@@ -402,7 +404,7 @@ The gateway opens the adapter as initiator and follower, so the kernel answers t
 Only messages that really mean a power change change `power`. Broadcasts such as Report Physical Address or Device Vendor ID never do (cec-mqtt-bridge had this bug: they set the TV "on").
 
 | CEC message | Event and state |
-|---|---|
+| --- | --- |
 | Report Power Status (0x90) | `power` |
 | Standby (0x36), broadcast or directed | `power: standby` for the sender, or for everyone on broadcast |
 | Image View On (0x04), Text View On (0x0D) seen from another device | `power: on` for the TV, `transition` until confirmed by poll |
@@ -414,7 +416,7 @@ Only messages that really mean a power change change `power`. Broadcasts such as
 ### 7.5 From commands to CEC
 
 | Field | Messages |
-|---|---|
+| --- | --- |
 | `power: "on"` | Image View On to the TV; User Control "Power On Function" (0x6D) to others |
 | `power: "standby"` | Standby (0x36) to the device |
 | `source: "board"` | Active Source with the board's address. Only when the TV is wanted on too; for audio only see 8.5. |
@@ -457,7 +459,7 @@ CEC carries about 100 remote key codes (arrows, OK, digits, colors, media, power
 The right command depends on the setup. The speaker's UI shows the choices that the catalog offers:
 
 | Setup | Targets | Why |
-|---|---|---|
+| --- | --- | --- |
 | A, audio only | `{"device":"audio","power":"on","system_audio":"on"}` | System Audio Mode Request carries the board's address, so the receiver turns on and selects the board **without the TV turning on** |
 | A, with picture | `{"device":"tv","power":"on"}`, `{"device":"bus","source":"board"}`, `{"device":"audio","system_audio":"on"}` | TV first; System Audio after the TV is on, or Samsung TVs keep the sound on their own speakers (section 10) |
 | B, learned input | `{"device":"audio","power":"on","audio_input":"input:3"}` | Works on receivers that support 0x6A |
@@ -485,7 +487,7 @@ Home Assistant is a consumer like any other, but uses HA MQTT discovery instead 
 Discovery messages are published when the catalog changes, never on state changes, so HA does not reload entities.
 
 | Capability | HA entities |
-|---|---|
+| --- | --- |
 | `power` | switch |
 | `source` (on `bus`) | select |
 | `audio_input` | select |
@@ -517,18 +519,18 @@ The `remote_key` event entity lets spare keys (red, green, yellow, blue, digits)
 CEC support differs a lot between vendors, and this is the biggest source of user complaints. The quirks table is keyed by the 24-bit vendor id from Give Device Vendor ID, applies per device, and can be overridden in `config.json` (`quirks` by vendor id). Vendor ids below must be checked against the IEEE registry and real devices before release.
 
 | Vendor | Vendor id | Problem reported by users | What the gateway does |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | Samsung (Anynet+) | `0x0000F0` | Drops frames sent too quickly, especially after firmware updates. Power status flips between on and standby. Turning the TV on over CEC sends the sound to the TV speakers instead of the receiver. | `min_gap_ms: 300`. Power state changes only after two matching reports in a row. After `power: on` for the TV, send System Audio Mode Request again once the TV is confirmed on. |
 | LG (SimpLink) | `0x00E091` | Does not honour Standby reliably. With other devices on the bus it turns itself back on about 5 s after power-off. Sends no message when turned off by its remote. | `power: standby` also sends User Control "Power Off Function" (0x6C). Re-wake guard: if the TV turns on again within 10 s of a standby the gateway sent, send standby once more. Polling is the only source of truth for power. |
-| Sony (BRAVIA Sync) | `0x080046` | "Standby linked to TV" only works reliably with Sony devices. | Never rely on the TV's broadcast standby to reach other devices: a restore sends Standby to each device directly. |
-| TCL | unknown, match by OSD name until known | Sends volume keys only after the ARC handshake. | With the virtual audio system (8.6), answer the ARC handshake. |
+| Sony (BRAVIA Sync) | `0x080046` | "Standby linked to TV" only works reliably with Sony devices. | Built in for every vendor: the gateway always sends Standby to each device directly, never relies on a broadcast. |
+| TCL | unknown, match by OSD name until known | Sends volume keys only after the ARC handshake. | Built in: the virtual audio system (8.6) always answers the ARC handshake. |
 | Philips | `0x00903E` | Known in libcec for vendor-specific key handling. | Placeholder: collect reports before adding behaviour. |
 | Panasonic (VIERA Link) | `0x008045` | Known in libcec for vendor-specific commands. | Placeholder: collect reports before adding behaviour. |
 | Denon / Marantz | `0x0005CD` | 0x6A input selection support varies by model. | Learn (8.5) decides per receiver. |
 | Yamaha | `0x00A0DE` | Same. | Same. |
 | Onkyo / Pioneer | `0x0009B0` / `0x00E036` | Same. | Same. |
 
-Quirk fields: `min_gap_ms`, `power_settle_ms`, `power_debounce` (reports needed before a power change counts), `standby_extra_key`, `rewake_guard_secs`, `resend_system_audio_after_tv_on`, `direct_standby`, `arc_handshake`. The gateway UI shows which quirks are active for each device, and the debug log names the quirk whenever one changes behaviour.
+Quirk fields: `min_gap_ms`, `power_settle_ms`, `power_debounce` (reports needed before a power change counts), `standby_extra_key`, `rewake_guard_secs`, `resend_system_audio_after_tv_on`. The gateway UI shows which quirks are active for each device, and the debug log names the quirk whenever one changes behaviour.
 
 ## 11. bluetooth-to-speaker as a consumer
 
@@ -605,7 +607,7 @@ Pairing uses "Just Works" (no PIN), as in the speaker. The pairing window is the
 For the web UI and local tools. Commands use the same JSON as MQTT.
 
 | Method | Route | Purpose |
-|---|---|---|
+| --- | --- | --- |
 | GET | `/api/info`, `/api/devices`, `/api/state` | Same content as the MQTT topics |
 | GET | `/api/events` | SSE stream of events |
 | POST | `/api/cmd` | Any command (`apply`, sessions, `learn_input`, `rescan`); answers with the reply |
@@ -628,7 +630,7 @@ Same CSRF rule as the speaker, optional `http.token` (3.8). Port 8781.
 Home Assistant renamed add-ons to "apps" in 2026.2. Ways for an app to make entities appear without the user writing config:
 
 | Way | Automatic? | Notes |
-|---|---|---|
+| --- | --- | --- |
 | **MQTT discovery (chosen)** | Yes, once the Mosquitto app and the MQTT integration are set up | `services: [mqtt:want]` gives the app the broker login through the Supervisor. The speaker already does this. |
 | Supervisor discovery (`discovery:` in `config.yaml`) | Shows "New device discovered" for an integration whose config flow handles the `hassio` source | Needs an integration on the HA side. Whether a custom integration gets the flow must be tested. |
 | Companion custom integration | Yes, if installed | The app could copy it into `/homeassistant/custom_components/`. Native entities without MQTT, but a second thing to maintain, and HA must restart. |
@@ -639,7 +641,7 @@ MQTT discovery only for v1. When MQTT is missing, `checks.rs` shows a problem wi
 ## 15. Two services or one app with plugins
 
 | Option | For | Against |
-|---|---|---|
+| --- | --- | --- |
 | **Two services (chosen)** | Crash isolation: the speaker builds with `panic = "abort"`, so a CEC bug in the same process would stop the audio. Least privilege per container. Users install only what they need. Setup C needs a network link anyway. Fits the gateway model: other gateways can join later. | Two installs and UIs. One pairing agent must step back (11.4). Shared code is copied unless extracted. |
 | One binary, Cargo features | One install, no agent conflict, link works without a broker | Setup C still needs the network link. One crash stops everything. The container gets the union of devices and capabilities. |
 | Runtime plugins (WASM, `dlopen`) | Third-party plugins | Rust has no stable ABI for `dlopen`. A WASM runtime adds megabytes. Plugins still need device access that a sandbox would block. |
@@ -649,7 +651,7 @@ Move the shared parts (config, MQTT client with the session rules from 3.1, HA d
 ## 16. Phases
 
 | # | Repo | Work | Done when |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 0 | shared | Protocol types, MQTT session rules, repeat filter, request/reply helper | Round-trip tests for every message; retained and repeated commands are ignored |
 | 1 | gateway | Skeleton, CEC core (non-blocking), own bus role, stable ids, catalog, capability rules, `apply`, events, quirks table, web UI, MQTT and HA discovery | TV and receiver controllable from HA; TV off triggers an HA automation; entities survive a power cut |
 | 2 | gateway | Sessions (settle window, takeover, check before restore, persistence); input learning | Test list "sessions" passes |

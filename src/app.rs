@@ -143,7 +143,10 @@ impl App {
             list.sort_by_key(|p| p.level);
         }
         let fix = if p.fix.is_empty() { String::new() } else { format!(" Fix: {}", p.fix.join(" ; ")) };
-        log::warn!("{}: {}{fix}", p.title, p.detail);
+        match p.level {
+            Level::Info => log::info!("{}: {}{fix}", p.title, p.detail),
+            _ => log::warn!("{}: {}{fix}", p.title, p.detail),
+        }
         self.notify();
     }
 

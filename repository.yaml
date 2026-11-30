@@ -1,0 +1,5 @@
+# Home Assistant app repository: add https://github.com/rosenkolev/bluetooth-to-hdmi-cec
+# in Settings > Apps > App store > Repositories.
+name: Bluetooth to HDMI-CEC
+url: https://github.com/rosenkolev/bluetooth-to-hdmi-cec
+maintainer: Rosen Kolev

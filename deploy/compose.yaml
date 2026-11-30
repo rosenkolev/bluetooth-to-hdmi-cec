@@ -1,0 +1,35 @@
+# Bluetooth to HDMI-CEC: plain Docker Compose (Portainer, Dockge, docker compose up -d).
+services:
+  bluetooth-to-hdmi-cec:
+    image: ghcr.io/rosenkolev/bluetooth-to-hdmi-cec:latest
+    container_name: bluetooth-to-hdmi-cec
+    restart: unless-stopped
+    # Host network: the web UI and the MQTT broker on the LAN.
+    network_mode: host
+    devices:
+      - /dev/cec0:/dev/cec0 # HDMI-CEC adapter (Raspberry Pi: cec0 is HDMI 1, cec1 is HDMI 2)
+    # Phone keys: Bluetooth keyboards appear under /dev/input. Remove both lines to turn them off.
+    device_cgroup_rules:
+      - "c 13:* rmw"
+    volumes:
+      - /dev/input:/dev/input:ro
+      - /run/dbus:/run/dbus:ro # the host's Bluetooth service (BlueZ), for pairing
+      - ./data:/data # settings, device ids, open sessions
+    # Least privilege. The app starts as root only to give the data folder and the devices to
+    # user 1000 (CHOWN, SETUID, SETGID), then runs as that user. Add NET_ADMIN only for CEC
+    # monitor mode (cec.monitor_all).
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETUID
+      - SETGID
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      # GATEWAY_NAME: "Living room TV"
+      # MQTT_HOST: "192.168.1.10"
+      # MQTT_USERNAME: ""
+      # MQTT_PASSWORD: ""
+      RUST_LOG: info
