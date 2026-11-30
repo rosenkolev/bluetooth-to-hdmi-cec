@@ -32,6 +32,7 @@ pub const MENU_REQUEST: u8 = 0x8d;
 pub const MENU_STATUS: u8 = 0x8e;
 pub const GIVE_DEVICE_POWER_STATUS: u8 = 0x8f;
 pub const REPORT_POWER_STATUS: u8 = 0x90;
+pub const GIVE_FEATURES: u8 = 0xa5;
 pub const REPORT_FEATURES: u8 = 0xa6;
 pub const INITIATE_ARC: u8 = 0xc0;
 pub const REPORT_ARC_INITIATED: u8 = 0xc1;
@@ -163,7 +164,7 @@ pub fn key_name(code: u8) -> Option<&'static str> {
 pub fn deck_key(opcode: u8, operand: u8) -> Option<&'static str> {
     match (opcode, operand) {
         (DECK_CONTROL, 1) => Some("next"),
-        (DECK_CONTROL, 2) => Some("rewind"),
+        (DECK_CONTROL, 2) => Some("previous"), // Skip Reverse
         (DECK_CONTROL, 3) => Some("stop"),
         (DECK_CONTROL, 4) => Some("eject"),
         (PLAY, 0x24) => Some("play"),

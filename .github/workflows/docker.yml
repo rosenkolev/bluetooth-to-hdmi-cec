@@ -9,7 +9,7 @@ on:
     branches: [main]
     tags: ["v*.*.*"]
   pull_request:
-    paths: [Dockerfile, .dockerignore, Cargo.toml, Cargo.lock, "crates/**", "src/**", "web/**"]
+    paths: [Dockerfile, .dockerignore, Cargo.toml, Cargo.lock, "crates/**", "src/**", "web/**", .github/workflows/docker.yml]
   workflow_dispatch:
 
 permissions:

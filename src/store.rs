@@ -28,9 +28,16 @@ pub fn load<T: DeserializeOwned>(path: &Path) -> std::io::Result<Option<T>> {
 /// Write a temporary file, flush it to disk, then rename it: a power cut leaves either the
 /// old or the new file, never an empty one. Owner-only, the config holds passwords.
 pub fn save<T: Serialize>(path: &Path, value: &T) {
+    match serde_json::to_string_pretty(value) {
+        Ok(text) => write_text(path, &text),
+        Err(e) => log::warn!("cannot save {}: {e}", path.display()),
+    }
+}
+
+/// Blocking file I/O: callers on the runtime thread go through `App::request_save`.
+pub fn write_text(path: &Path, text: &str) {
     let tmp = path.with_extension("json.tmp");
     let res = (|| -> std::io::Result<()> {
-        let text = serde_json::to_string_pretty(value)?;
         let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;

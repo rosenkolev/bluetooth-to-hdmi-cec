@@ -28,7 +28,7 @@ fn main() {
         log::error!("cannot create data dir {}: {e}", data_dir.display());
     }
     // Before any thread starts: become a normal user when that is safe.
-    let peek = config::Config::load(&data_dir);
+    let peek = config::Config::peek(&data_dir);
     let root_reason = privilege::drop_root(&data_dir, peek.http.port, &peek.cec.device);
     let cfg = config::Config::load(&data_dir);
     cfg.save(&data_dir);

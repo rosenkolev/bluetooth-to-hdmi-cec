@@ -5,33 +5,33 @@ use crate::catalog::BUS;
 use peerlink::{Action, Command, Info, RepeatFilter, Target};
 use rumqttc::{AsyncClient, Event, LastWill, MqttOptions, Packet, QoS, TlsConfiguration, Transport};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub async fn run(app: Arc<App>) {
     let mut cfg = app.cfg();
-    if !cfg.mqtt.enabled {
-        match tokio::task::spawn_blocking(supervisor_mqtt).await.ok().flatten() {
-            Some((host, port, username, password)) => {
-                log::info!("mqtt: using the broker from the Home Assistant Supervisor");
-                (cfg.mqtt.host, cfg.mqtt.port, cfg.mqtt.username, cfg.mqtt.password) = (host, port, username, password);
-            }
-            None => {
-                app.set_problem(
-                    Problem::new(
-                        "mqtt",
-                        Level::Info,
-                        "No MQTT broker",
-                        "Home Assistant entities and the link with bluetooth-to-speaker need an MQTT broker.",
-                    )
-                    .fix(&[
-                        "# Home Assistant: install the Mosquitto app and the MQTT integration",
-                        "# else set MQTT_HOST",
-                    ]),
-                );
-                return;
-            }
+    // As a Home Assistant app, the broker comes from the Supervisor; Mosquitto may be
+    // installed later, so keep asking.
+    while !cfg.mqtt.enabled {
+        if let Some(m) = tokio::task::spawn_blocking(supervisor_mqtt).await.ok().flatten() {
+            log::info!("mqtt: using the broker from the Home Assistant Supervisor");
+            cfg.mqtt = crate::config::MqttConfig { enabled: true, ..m };
+            break;
         }
+        app.set_problem(
+            Problem::new(
+                "mqtt",
+                Level::Info,
+                "No MQTT broker",
+                "Home Assistant entities and the link with bluetooth-to-speaker need an MQTT broker.",
+            )
+            .fix(&["# Home Assistant: install the Mosquitto app and the MQTT integration", "# else set MQTT_HOST"]),
+        );
+        if std::env::var("SUPERVISOR_TOKEN").is_err() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
     }
     let (node, base) = (app.node.clone(), app.base.clone());
     let avail = format!("{base}/availability");
@@ -109,6 +109,19 @@ async fn announce(app: &App, client: &AsyncClient) {
     let info = serde_json::to_string(&app.info()).unwrap_or_default();
     let _ = client.publish(peerlink::discovery_topic(&app.node), QoS::AtLeastOnce, true, info).await;
     let _ = client.publish(format!("{base}/availability"), QoS::AtLeastOnce, true, "online").await;
+    // A restarted broker may have lost the retained topics.
+    let state = serde_json::to_string(&app.model.lock().unwrap().state(app.bus.is_up())).unwrap_or_default();
+    let _ = client.publish(format!("{base}/state"), QoS::AtLeastOnce, true, state).await;
+    let problems: Vec<String> =
+        app.problems().into_iter().filter(|p| p.level != Level::Info).map(|p| p.title).collect();
+    let _ = client
+        .publish(
+            format!("{base}/problems"),
+            QoS::AtLeastOnce,
+            true,
+            serde_json::to_string(&problems).unwrap_or_default(),
+        )
+        .await;
     publish_catalog(app, client, true).await;
 }
 
@@ -221,7 +234,7 @@ fn ha_command(app: &Arc<App>, path: &str, payload: &str) {
 /// State on every change (debounced); the catalog and HA discovery when they change.
 async fn publisher(app: Arc<App>, client: AsyncClient) {
     let mut rx = app.changed.subscribe();
-    let mut last_state = String::new();
+    let (mut last_state, mut last_info, mut last_problems) = (String::new(), String::new(), String::new());
     loop {
         if rx.changed().await.is_err() {
             return;
@@ -232,6 +245,19 @@ async fn publisher(app: Arc<App>, client: AsyncClient) {
         if state != last_state {
             let _ = client.publish(format!("{}/state", app.base), QoS::AtLeastOnce, true, state.clone()).await;
             last_state = state;
+        }
+        // A rename changes the announcement; problems feed the HA problem sensor.
+        let info = serde_json::to_string(&app.info()).unwrap_or_default();
+        if info != last_info {
+            let _ = client.publish(peerlink::discovery_topic(&app.node), QoS::AtLeastOnce, true, info.clone()).await;
+            last_info = info;
+        }
+        let problems: Vec<String> =
+            app.problems().into_iter().filter(|p| p.level != Level::Info).map(|p| p.title).collect();
+        let problems = serde_json::to_string(&problems).unwrap_or_default();
+        if problems != last_problems {
+            let _ = client.publish(format!("{}/problems", app.base), QoS::AtLeastOnce, true, problems.clone()).await;
+            last_problems = problems;
         }
     }
 }
@@ -256,23 +282,41 @@ async fn event_publisher(app: Arc<App>, client: AsyncClient) {
     }
 }
 
-static LAST_CATALOG: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// What was last published: the catalog with the settings that shape HA discovery, and the
+/// discovery topics, so entities that are gone can be removed.
+struct Published {
+    key: String,
+    topics: HashSet<String>,
+}
 
-/// `devices` topic and HA discovery, only when the catalog changed (or `force`).
+static PUBLISHED: std::sync::LazyLock<std::sync::Mutex<Published>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Published { key: String::new(), topics: HashSet::new() }));
+
+/// `devices` topic and HA discovery, when the catalog, the name, the key buttons or the
+/// prefix changed (or `force`). Entities no longer offered get an empty config (removed).
 async fn publish_catalog(app: &App, client: &AsyncClient, force: bool) {
     let catalog = app.model.lock().unwrap().catalog();
     let text = serde_json::to_string(&catalog).unwrap_or_default();
-    {
-        let mut last = LAST_CATALOG.lock().unwrap();
-        if !force && *last == text {
+    let cfg = app.cfg();
+    let key = format!("{text}|{}|{:?}|{}", cfg.name, cfg.ha.key_buttons, cfg.mqtt.discovery_prefix);
+    let entities = discovery(app, &catalog, &cfg.mqtt.discovery_prefix, &cfg.ha.key_buttons);
+    let gone: Vec<String> = {
+        let mut last = PUBLISHED.lock().unwrap();
+        if !force && last.key == key {
             return;
         }
-        *last = text.clone();
-    }
+        last.key = key;
+        let now: HashSet<String> = entities.iter().map(|(t, _)| t.clone()).collect();
+        let gone = last.topics.difference(&now).cloned().collect();
+        last.topics = now;
+        gone
+    };
     let _ = client.publish(format!("{}/devices", app.base), QoS::AtLeastOnce, true, text).await;
-    let cfg = app.cfg();
-    for (topic, payload) in discovery(app, &catalog, &cfg.mqtt.discovery_prefix, &cfg.ha.key_buttons) {
+    for (topic, payload) in entities {
         let _ = client.publish(topic, QoS::AtLeastOnce, true, payload.to_string()).await;
+    }
+    for topic in gone {
+        let _ = client.publish(topic, QoS::AtLeastOnce, true, "").await;
     }
 }
 
@@ -370,7 +414,8 @@ fn discovery(app: &App, catalog: &peerlink::Devices, prefix: &str, key_buttons: 
                     "command_topic": cmd(cap),
                     "command_template": format!("{{{{ {}[value] }}}}", Value::Object(to_id)),
                     "state_topic": state,
-                    "value_template": format!("{{{{ {}.get({template}, '') }}}}", Value::Object(to_name)),
+                    // "None": unknown, instead of keeping a stale option.
+                    "value_template": format!("{{{{ {}.get({template}, 'None') }}}}", Value::Object(to_name)),
                     "options": names,
                     "icon": "mdi:video-input-hdmi",
                 }),
@@ -442,6 +487,31 @@ fn discovery(app: &App, catalog: &peerlink::Devices, prefix: &str, key_buttons: 
                 "Rescan devices",
                 json!({ "command_topic": cmd("rescan"), "entity_category": "diagnostic", "icon": "mdi:refresh" }),
             );
+            let names: serde_json::Map<String, Value> =
+                c.source.iter().flat_map(|o| &o.options).map(|o| (o.id.clone(), json!(o.name))).collect();
+            entity(
+                "sensor",
+                "active_source",
+                "Active source",
+                json!({
+                    "state_topic": state,
+                    "value_template": format!("{{{{ {}.get(value_json.bus.source, value_json.bus.source) }}}}", Value::Object(names)),
+                    "icon": "mdi:video-input-hdmi",
+                }),
+            );
+            entity(
+                "binary_sensor",
+                "problem",
+                "Setup problem",
+                json!({
+                    "state_topic": format!("{base}/problems"),
+                    "value_template": "{{ 'ON' if value_json | length > 0 else 'OFF' }}",
+                    "json_attributes_topic": format!("{base}/problems"),
+                    "json_attributes_template": "{{ {'problems': value_json} | tojson }}",
+                    "device_class": "problem",
+                    "entity_category": "diagnostic",
+                }),
+            );
         }
     }
     out
@@ -454,7 +524,7 @@ fn slug(s: &str) -> String {
 }
 
 /// MQTT broker from the Home Assistant Supervisor, when running as a Home Assistant app.
-fn supervisor_mqtt() -> Option<(String, u16, String, String)> {
+fn supervisor_mqtt() -> Option<crate::config::MqttConfig> {
     let token = std::env::var("SUPERVISOR_TOKEN").ok()?;
     let body = ureq::get("http://supervisor/services/mqtt")
         .set("Authorization", &format!("Bearer {token}"))
@@ -466,10 +536,12 @@ fn supervisor_mqtt() -> Option<(String, u16, String, String)> {
     let v: Value = serde_json::from_str(&body).ok()?;
     let d = v.get("data")?;
     let text = |k: &str| d.get(k).and_then(|s| s.as_str()).unwrap_or_default().to_string();
-    Some((
-        text("host"),
-        d.get("port").and_then(|p| p.as_u64()).unwrap_or(1883) as u16,
-        text("username"),
-        text("password"),
-    ))
+    Some(crate::config::MqttConfig {
+        host: text("host"),
+        port: d.get("port").and_then(|p| p.as_u64()).unwrap_or(1883) as u16,
+        username: text("username"),
+        password: text("password"),
+        tls: d.get("ssl").and_then(|s| s.as_bool()).unwrap_or(false),
+        ..Default::default()
+    })
 }

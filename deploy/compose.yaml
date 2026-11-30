@@ -29,6 +29,8 @@ services:
       - no-new-privileges:true
     environment:
       # GATEWAY_NAME: "Living room TV"
+      # Host's input group (getent group input), for phones that connect after start:
+      # INPUT_GID: "105"
       # MQTT_HOST: "192.168.1.10"
       # MQTT_USERNAME: ""
       # MQTT_PASSWORD: ""

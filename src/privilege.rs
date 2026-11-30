@@ -29,7 +29,9 @@ pub fn drop_root(data_dir: &Path, http_port: u16, cec_device: &str) -> Option<St
     nodes.extend(
         std::fs::read_dir("/dev/input").into_iter().flatten().flatten().map(|e| e.path().display().to_string()),
     );
-    let mut groups: Vec<u32> = Vec::new();
+    // INPUT_GID: the host's input group, for phones that connect after start (no
+    // /dev/input/event node yet to read the group from).
+    let mut groups: Vec<u32> = env("INPUT_GID").into_iter().collect();
     for node in &nodes {
         let Ok(meta) = std::fs::metadata(node) else { continue };
         if meta.gid() != 0 && !groups.contains(&meta.gid()) {
@@ -46,20 +48,28 @@ pub fn drop_root(data_dir: &Path, http_port: u16, cec_device: &str) -> Option<St
             return Some(format!("cannot hand {} to user {uid}: {e}", data_dir.display()));
         }
     }
+    // Without KEEPCAPS the kernel clears every capability when the uid changes. It is set only
+    // to keep NET_ADMIN (CEC monitor mode), and then everything else is dropped explicitly.
     let keep_net_admin = caps().is_ok_and(|c| c.permitted & (1 << CAP_NET_ADMIN) != 0);
     let check = |r: libc::c_int| if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) };
     let switched = unsafe {
         let gids: Vec<libc::gid_t> = groups.iter().map(|&g| g as libc::gid_t).collect();
         check(libc::setgroups(gids.len() as _, gids.as_ptr()))
             .and_then(|_| check(libc::setresgid(gid, gid, gid)))
-            .and_then(|_| check(libc::prctl(libc::PR_SET_KEEPCAPS, 1, 0, 0, 0)))
+            .and_then(|_| if keep_net_admin { check(libc::prctl(libc::PR_SET_KEEPCAPS, 1, 0, 0, 0)) } else { Ok(()) })
             .and_then(|_| check(libc::setresuid(uid, uid, uid)))
     };
     if let Err(e) = switched {
         return Some(format!("cannot switch to user {uid}: {e} (needs CHOWN, SETUID, SETGID)"));
     }
-    unsafe { libc::prctl(libc::PR_SET_KEEPCAPS, 0, 0, 0, 0) };
-    let _ = set_caps(if keep_net_admin { 1 << CAP_NET_ADMIN } else { 0 });
+    if keep_net_admin {
+        unsafe { libc::prctl(libc::PR_SET_KEEPCAPS, 0, 0, 0, 0) };
+        if let Err(e) = set_caps(1 << CAP_NET_ADMIN).or_else(|_| set_caps(0)) {
+            // Still holding SETUID/SETGID/CHOWN as user {uid} would let it become root again.
+            log::error!("cannot drop capabilities after switching to user {uid}: {e}; stopping");
+            std::process::exit(1);
+        }
+    }
     log::info!("running as user {uid}");
     None
 }

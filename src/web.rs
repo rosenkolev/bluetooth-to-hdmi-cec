@@ -2,8 +2,8 @@
 
 use crate::app::App;
 use crate::config::Config;
-use axum::extract::{Path, Request, State};
-use axum::http::{header, Method, StatusCode};
+use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -13,7 +13,11 @@ use futures_util::stream::{self, Stream};
 use serde::Deserialize;
 use serde_json::json;
 use std::convert::Infallible;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+
+/// Home Assistant's ingress proxy on the Supervisor network.
+const INGRESS_PROXY: IpAddr = IpAddr::V4(Ipv4Addr::new(172, 30, 32, 2));
 
 const INDEX: &str = include_str!("../web/index.html");
 
@@ -41,35 +45,84 @@ pub async fn run(app: Arc<App>) {
         Err(e) => return log::error!("web UI cannot bind port {port}: {e}"),
     };
     log::info!("web UI on http://0.0.0.0:{port}");
-    if let Err(e) = axum::serve(listener, router).await {
+    if let Err(e) = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await {
         log::error!("web server: {e}");
     }
 }
 
-/// Refuse changes requested by other web sites (cross-site request forgery), and check the
-/// optional API token. Home Assistant ingress requests never need the token.
 async fn guard(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
-    let h = req.headers();
-    let text = |name: &str| h.get(name).and_then(|v| v.to_str().ok());
-    let ingress = text("x-ingress-path").is_some();
-    let token = app.cfg().http.token;
-    let needs_token = !token.is_empty() && !ingress && req.uri().path().starts_with("/api/");
-    if needs_token && text("authorization") != Some(&format!("Bearer {token}")) {
-        return (StatusCode::UNAUTHORIZED, "token required").into_response();
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
+    let http = app.cfg().http;
+    let request =
+        Incoming { method: req.method(), path: req.uri().path(), query: req.uri().query(), headers: req.headers() };
+    match check(&request, peer, &http.token, &http.allowed_hosts) {
+        Ok(()) => next.run(req).await,
+        Err((status, why)) => (status, why).into_response(),
     }
-    if req.method() != Method::GET && req.method() != Method::HEAD {
-        let cross = match text("sec-fetch-site") {
-            Some(site) => site == "cross-site",
-            None => match (text("origin"), text("host")) {
-                (Some(origin), Some(host)) => !ingress && origin.split("://").nth(1) != Some(host),
-                _ => false, // not a browser (curl, scripts)
-            },
-        };
-        if cross {
-            return (StatusCode::FORBIDDEN, "cross-site request refused").into_response();
+}
+
+struct Incoming<'a> {
+    method: &'a Method,
+    path: &'a str,
+    query: Option<&'a str>,
+    headers: &'a HeaderMap,
+}
+
+/// Who may use the API (design 3.8):
+/// - Home Assistant ingress: only requests from the ingress proxy's address.
+/// - Host header: an IP address, `localhost`, `*.local` or `http.allowed_hosts`, so a web
+///   page cannot reach the API by pointing its own domain at the board (DNS rebinding).
+/// - Token: when set, every API call except `GET /api/info` (the health check) needs it, as
+///   `Authorization: Bearer` or, for the event stream, `?token=`.
+/// - Changes only from the same origin (cross-site request forgery).
+fn check(
+    r: &Incoming,
+    peer: Option<IpAddr>,
+    token: &str,
+    allowed_hosts: &[String],
+) -> Result<(), (StatusCode, &'static str)> {
+    let text = |name: &str| r.headers.get(name).and_then(|v| v.to_str().ok());
+    let ingress = peer == Some(INGRESS_PROXY);
+    if ingress {
+        return Ok(());
+    }
+    let host = text("host").map(host_name).unwrap_or_default();
+    let known_host = host.parse::<IpAddr>().is_ok()
+        || host.eq_ignore_ascii_case("localhost")
+        || host.to_ascii_lowercase().ends_with(".local")
+        || allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host));
+    if !known_host {
+        return Err((StatusCode::FORBIDDEN, "unknown host name: add it to http.allowed_hosts"));
+    }
+    let health_check = r.method == Method::GET && r.path == "/api/info";
+    if !token.is_empty() && r.path.starts_with("/api/") && !health_check {
+        let bearer = text("authorization") == Some(&format!("Bearer {token}"));
+        let query = r.query.into_iter().flat_map(|q| q.split('&')).any(|p| p.strip_prefix("token=") == Some(token));
+        if !bearer && !query {
+            return Err((StatusCode::UNAUTHORIZED, "token required"));
         }
     }
-    next.run(req).await
+    if r.method != Method::GET && r.method != Method::HEAD {
+        let same_origin = match text("sec-fetch-site") {
+            Some(site) => site == "same-origin" || site == "none",
+            None => match text("origin") {
+                Some(origin) => origin.split("://").nth(1) == text("host"),
+                None => true, // not a browser (curl, scripts)
+            },
+        };
+        if !same_origin {
+            return Err((StatusCode::FORBIDDEN, "cross-site request refused"));
+        }
+    }
+    Ok(())
+}
+
+/// "pi.local:8781" -> "pi.local", "[::1]:8781" -> "::1".
+fn host_name(host: &str) -> String {
+    match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default().to_string(),
+        None => host.split(':').next().unwrap_or_default().to_string(),
+    }
 }
 
 async fn events(State(app): State<Arc<App>>) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
@@ -132,30 +185,84 @@ async fn get_config(State(app): State<Arc<App>>) -> Json<Config> {
     Json(cfg)
 }
 
-async fn put_config(State(app): State<Arc<App>>, Json(mut new): Json<Config>) -> Json<serde_json::Value> {
+async fn put_config(State(app): State<Arc<App>>, Json(mut new): Json<Config>) -> Response {
     new.sanitize();
     let old = app.cfg();
     if new.mqtt.password == "********" {
+        // The stored password goes only to the broker it was entered for.
+        let same_broker =
+            (&new.mqtt.host, new.mqtt.port, &new.mqtt.username) == (&old.mqtt.host, old.mqtt.port, &old.mqtt.username);
+        if !same_broker {
+            let error = "Enter the MQTT password again for the new broker";
+            return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": error }))).into_response();
+        }
         new.mqtt.password = old.mqtt.password.clone();
     }
     if new.http.token == "********" {
         new.http.token = old.http.token.clone();
     }
+    // Deployment setting: the health check and Home Assistant ingress use the start-up port.
+    new.http.port = old.http.port;
     let restart_needed = serde_json::to_value(&new.mqtt).ok() != serde_json::to_value(&old.mqtt).ok()
         || serde_json::to_value(&new.cec).ok() != serde_json::to_value(&old.cec).ok()
-        || new.http.port != old.http.port
         || new.bluetooth.adapter != old.bluetooth.adapter
         || new.hid.enabled != old.hid.enabled;
     *app.cfg.write().unwrap() = new;
     app.save_config();
     app.model.lock().unwrap().catalog_dirty = true; // names, key buttons
     app.emit(Vec::new());
-    Json(json!({ "ok": true, "restart_needed": restart_needed }))
+    Json(json!({ "ok": true, "restart_needed": restart_needed })).into_response()
 }
 
 async fn pair(State(app): State<Arc<App>>) -> StatusCode {
     app.pair_request.notify_one();
     StatusCode::NO_CONTENT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        pairs.iter().map(|(k, v)| (axum::http::HeaderName::from_static(k), v.parse().unwrap())).collect()
+    }
+
+    fn run(
+        method: Method,
+        path: &str,
+        query: Option<&str>,
+        h: &HeaderMap,
+        peer: [u8; 4],
+        token: &str,
+    ) -> Result<(), StatusCode> {
+        let r = Incoming { method: &method, path, query, headers: h };
+        check(&r, Some(IpAddr::from(peer)), token, &["tv.example.org".into()]).map_err(|e| e.0)
+    }
+
+    #[test]
+    fn api_access_rules() {
+        let lan = [192, 168, 1, 5];
+        let ip_host = headers(&[("host", "192.168.1.20:8781")]);
+        assert!(run(Method::GET, "/api/state", None, &ip_host, lan, "").is_ok());
+        // DNS rebinding: a foreign host name.
+        let evil = headers(&[("host", "evil.example.com:8781")]);
+        assert_eq!(run(Method::GET, "/api/state", None, &evil, lan, ""), Err(StatusCode::FORBIDDEN));
+        assert!(run(Method::GET, "/api/state", None, &headers(&[("host", "tv.example.org")]), lan, "").is_ok());
+        // Token: header, query (event stream), and the health check without it.
+        assert_eq!(run(Method::GET, "/api/state", None, &ip_host, lan, "s3cret"), Err(StatusCode::UNAUTHORIZED));
+        assert!(run(Method::GET, "/api/events", Some("token=s3cret"), &ip_host, lan, "s3cret").is_ok());
+        assert!(run(Method::GET, "/api/info", None, &ip_host, lan, "s3cret").is_ok());
+        let bearer = headers(&[("host", "pi.local"), ("authorization", "Bearer s3cret")]);
+        assert!(run(Method::POST, "/api/cmd", None, &bearer, lan, "s3cret").is_ok());
+        // A forged ingress header does not help; the ingress proxy's address does.
+        let forged = headers(&[("host", "pi.local"), ("x-ingress-path", "/x")]);
+        assert_eq!(run(Method::GET, "/api/state", None, &forged, lan, "s3cret"), Err(StatusCode::UNAUTHORIZED));
+        assert!(run(Method::GET, "/api/state", None, &forged, [172, 30, 32, 2], "s3cret").is_ok());
+        // Only same-origin changes.
+        let same_site = headers(&[("host", "pi.local"), ("sec-fetch-site", "same-site")]);
+        assert_eq!(run(Method::POST, "/api/pair", None, &same_site, lan, ""), Err(StatusCode::FORBIDDEN));
+        assert!(run(Method::POST, "/api/pair", None, &headers(&[("host", "[::1]:8781")]), lan, "").is_ok());
+    }
 }
 
 #[derive(Deserialize)]

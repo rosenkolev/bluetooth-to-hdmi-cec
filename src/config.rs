@@ -23,6 +23,8 @@ pub struct HttpConfig {
     pub port: u16,
     /// Bearer token for the HTTP API; empty: no login (Home Assistant ingress never needs it).
     pub token: String,
+    /// Host names the web UI may be opened with, besides IP addresses, localhost and *.local.
+    pub allowed_hosts: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -98,7 +100,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             name: String::new(),
-            http: HttpConfig { port: 8781, token: String::new() },
+            http: HttpConfig { port: 8781, token: String::new(), allowed_hosts: Vec::new() },
             cec: CecConfig::default(),
             hid: HidConfig::default(),
             bluetooth: BluetoothConfig { adapter: "hci0".into(), agent: "auto".into(), pairing_window_secs: 120 },
@@ -177,49 +179,98 @@ impl Config {
         data_dir.join("config.json")
     }
 
+    fn from_file(data_dir: &Path) -> std::io::Result<Config> {
+        Ok(crate::store::load::<Config>(&Self::path(data_dir))?.unwrap_or_else(|| {
+            let mut c = Config::default();
+            if let Ok(v) = std::env::var("GATEWAY_NAME") {
+                c.name = v;
+            }
+            c
+        }))
+    }
+
+    /// Settings before the privilege drop, when the file may not be readable yet: only the
+    /// port and the CEC device are used. Never turns saving off.
+    pub fn peek(data_dir: &Path) -> Config {
+        let mut cfg = Self::from_file(data_dir).unwrap_or_default();
+        cfg.apply_env();
+        cfg
+    }
+
     pub fn load(data_dir: &Path) -> Config {
-        let path = Self::path(data_dir);
-        let mut cfg = match crate::store::load::<Config>(&path) {
-            Ok(Some(c)) => c,
-            Ok(None) => {
-                let mut c = Config::default();
-                if let Ok(v) = std::env::var("GATEWAY_NAME") {
-                    c.name = v;
-                }
+        let mut cfg = match Self::from_file(data_dir) {
+            Ok(c) => {
+                UNREADABLE.store(false, std::sync::atomic::Ordering::Relaxed);
                 c
             }
             Err(e) => {
-                log::error!("cannot read {}: {e}; using defaults and not saving", path.display());
+                log::error!("cannot read {}: {e}; using defaults and not saving", Self::path(data_dir).display());
                 UNREADABLE.store(true, std::sync::atomic::Ordering::Relaxed);
                 Config::default()
             }
         };
-        // Deployment settings: the environment always wins.
-        let env = |k: &str| std::env::var(k).ok();
-        if let Some(v) = env("CEC_DEVICE") {
-            cfg.cec.device = v;
-        }
-        if let Some(v) = env("BT_ADAPTER") {
-            cfg.bluetooth.adapter = v;
-        }
-        if let Some(p) = env("HTTP_PORT").and_then(|v| v.parse().ok()) {
-            cfg.http.port = p;
-        }
-        if let Some(v) = env("MQTT_HOST") {
-            cfg.mqtt.enabled = true;
-            cfg.mqtt.host = v;
-        }
-        if let Some(p) = env("MQTT_PORT").and_then(|v| v.parse().ok()) {
-            cfg.mqtt.port = p;
-        }
-        if let Some(v) = env("MQTT_USERNAME") {
-            cfg.mqtt.username = v;
-        }
-        if let Some(v) = env("MQTT_PASSWORD") {
-            cfg.mqtt.password = v;
-        }
+        cfg.apply_env();
         cfg.sanitize();
         cfg
+    }
+
+    /// Deployment settings: the environment always wins, but is never written to the file.
+    fn apply_env(&mut self) {
+        let env = |k: &str| std::env::var(k).ok();
+        if let Some(v) = env("CEC_DEVICE") {
+            self.cec.device = v;
+        }
+        if let Some(v) = env("BT_ADAPTER") {
+            self.bluetooth.adapter = v;
+        }
+        match env("HTTP_PORT").and_then(|v| v.parse().ok()) {
+            Some(p) => self.http.port = p,
+            // Home Assistant ingress expects the port in the app's config.yaml.
+            None if env("SUPERVISOR_TOKEN").is_some() => self.http.port = HttpConfig::default().port,
+            None => {}
+        }
+        if let Some(v) = env("MQTT_HOST") {
+            self.mqtt.enabled = true;
+            self.mqtt.host = v;
+        }
+        if let Some(p) = env("MQTT_PORT").and_then(|v| v.parse().ok()) {
+            self.mqtt.port = p;
+        }
+        if let Some(v) = env("MQTT_USERNAME") {
+            self.mqtt.username = v;
+        }
+        if let Some(v) = env("MQTT_PASSWORD") {
+            self.mqtt.password = v;
+        }
+    }
+
+    /// This config with the values that came from the environment put back to `file`.
+    fn without_env(&self, file: &Config) -> Config {
+        let env = |k: &str| std::env::var(k).is_ok();
+        let mut out = self.clone();
+        if env("CEC_DEVICE") {
+            out.cec.device = file.cec.device.clone();
+        }
+        if env("BT_ADAPTER") {
+            out.bluetooth.adapter = file.bluetooth.adapter.clone();
+        }
+        if env("HTTP_PORT") || env("SUPERVISOR_TOKEN") {
+            out.http.port = file.http.port;
+        }
+        if env("MQTT_HOST") {
+            out.mqtt.enabled = file.mqtt.enabled;
+            out.mqtt.host = file.mqtt.host.clone();
+        }
+        if env("MQTT_PORT") {
+            out.mqtt.port = file.mqtt.port;
+        }
+        if env("MQTT_USERNAME") {
+            out.mqtt.username = file.mqtt.username.clone();
+        }
+        if env("MQTT_PASSWORD") {
+            out.mqtt.password = file.mqtt.password.clone();
+        }
+        out
     }
 
     pub fn sanitize(&mut self) {
@@ -250,7 +301,8 @@ impl Config {
         if UNREADABLE.load(std::sync::atomic::Ordering::Relaxed) {
             return; // the user's settings are there; defaults must not replace them
         }
-        crate::store::save(&Self::path(data_dir), self);
+        let file = Self::from_file(data_dir).unwrap_or_default();
+        crate::store::save(&Self::path(data_dir), &self.without_env(&file));
     }
 }
 

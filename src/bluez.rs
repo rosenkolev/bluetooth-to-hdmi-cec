@@ -98,6 +98,8 @@ async fn session(app: &Arc<App>) -> zbus::Result<()> {
         }
     };
     manager("RegisterAgent").await?;
+    // A restarted bluetoothd has a new bus name and has forgotten the agent.
+    let owner = bluez_owner(&conn).await?;
     let mut is_default = false;
     loop {
         let want_default = !speaker_on_this_host(app) && app.cfg().bluetooth.agent != "passive";
@@ -116,10 +118,16 @@ async fn session(app: &Arc<App>) -> zbus::Result<()> {
             is_default = want_default;
         }
         tokio::select! {
-            _ = app.pair_request.notified() => pair(app, &conn, is_default).await,
+            _ = app.pair_request.notified() => {
+                if !app.pairing_open() {
+                    // Own task: the window must not stop the checks below.
+                    tokio::spawn(pair(app.clone(), conn.clone(), is_default));
+                }
+            }
             _ = tokio::time::sleep(Duration::from_secs(30)) => {
-                // A BlueZ restart drops the agent: start over.
-                call(&conn, "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", &()).await?;
+                if bluez_owner(&conn).await? != owner {
+                    return Err(zbus::Error::Failure("BlueZ restarted".into())); // register again
+                }
             }
         }
     }
@@ -135,7 +143,51 @@ fn speaker_on_this_host(app: &App) -> bool {
     })
 }
 
-async fn pair(app: &Arc<App>, conn: &Connection, is_default: bool) {
+async fn bluez_owner(conn: &Connection) -> zbus::Result<String> {
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "GetNameOwner",
+            &("org.bluez",),
+        )
+        .await?;
+    reply.body().deserialize::<String>()
+}
+
+type ManagedObjects = std::collections::HashMap<
+    zbus::OwnedObjectPath,
+    std::collections::HashMap<String, std::collections::HashMap<String, OwnedVariant>>,
+>;
+
+/// Bluetooth addresses (lower case) of paired phones: the only devices whose keys go to
+/// the TV (design 8.3).
+pub async fn paired_phones() -> std::collections::HashSet<String> {
+    let objects = async {
+        let conn = Connection::system().await?;
+        let reply = conn
+            .call_method(Some("org.bluez"), "/", Some("org.freedesktop.DBus.ObjectManager"), "GetManagedObjects", &())
+            .await?;
+        reply.body().deserialize::<ManagedObjects>()
+    };
+    let Ok(objects) = objects.await else { return Default::default() };
+    objects
+        .values()
+        .filter_map(|ifaces| ifaces.get("org.bluez.Device1"))
+        .filter(|d| d.get("Paired").and_then(|v| bool::try_from(v.clone()).ok()) == Some(true))
+        .filter(|d| {
+            let icon = d.get("Icon").and_then(|v| String::try_from(v.clone()).ok()).unwrap_or_default();
+            let class = d.get("Class").and_then(|v| u32::try_from(v.clone()).ok()).unwrap_or(0);
+            icon.starts_with("phone") || (class >> 8) & 0x1f == 2 // major device class "phone"
+        })
+        .filter_map(|d| d.get("Address").and_then(|v| String::try_from(v.clone()).ok()))
+        .map(|a| a.to_lowercase())
+        .collect()
+}
+
+async fn pair(app: Arc<App>, conn: Connection, is_default: bool) {
+    let (app, conn) = (&app, &conn);
     if !is_default {
         let speaker = app
             .peers

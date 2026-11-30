@@ -64,6 +64,8 @@ pub struct Bus {
     probing: Mutex<HashSet<u8>>,
     pub rescan: Notify,
     caps: AtomicU8,
+    /// The monitor-mode reader runs once, across adapter reopens.
+    monitor_started: std::sync::atomic::AtomicBool,
 }
 
 const CAPS_NEEDS_HPD: u8 = 1;
@@ -86,7 +88,7 @@ impl Bus {
     /// previous frame to the same destination (vendor quirk).
     pub async fn send_as(&self, from: u8, to: u8, data: &[u8], gap_ms: u64) -> Result<(), CecError> {
         let adapter = self.adapter()?;
-        let status_rx = {
+        let (seq, status_rx) = {
             let mut last = self.tx_lock.lock().await;
             if let Some(wait) = last.get(&to).and_then(|t| Duration::from_millis(gap_ms).checked_sub(t.elapsed())) {
                 tokio::time::sleep(wait).await;
@@ -96,9 +98,11 @@ impl Bus {
             let (tx, rx) = oneshot::channel();
             self.pending.lock().unwrap().insert(seq, tx);
             last.insert(to, Instant::now());
-            rx
+            (seq, rx)
         };
-        match tokio::time::timeout(Duration::from_secs(3), status_rx).await {
+        let result = tokio::time::timeout(Duration::from_secs(3), status_rx).await;
+        self.pending.lock().unwrap().remove(&seq); // result lost (adapter reopened, messages dropped)
+        match result {
             Ok(Ok(status)) if status & sys::TX_OK != 0 => Ok(()),
             Ok(Ok(status)) if status & sys::TX_NACK != 0 => Err(CecError::Nack),
             Ok(Ok(status)) => Err(CecError::Io(format!("transmit failed (status {status:#x})"))),
@@ -122,7 +126,10 @@ impl Bus {
         self.waiters.lock().unwrap().push(Waiter { from: reply_from, opcode: reply, asked, tx });
         let sent = self.send_as(from, to, data, gap_ms).await;
         let result = match sent {
-            Err(e) => Err(e),
+            Err(e) => {
+                drop(rx); // closes the waiter, so the clean-up below removes it
+                Err(e)
+            }
             Ok(()) => match tokio::time::timeout(timeout, rx).await {
                 Ok(Ok(m)) if m.opcode() == Some(FEATURE_ABORT) => {
                     Err(CecError::FeatureAbort(m.params().get(1).copied().unwrap_or(0)))
@@ -247,7 +254,7 @@ fn open(app: &Arc<App>, device: &str) -> std::io::Result<Arc<Adapter>> {
                 "Monitor mode is not supported",
                 format!("The {} driver cannot see messages between other devices.", caps.driver()),
             ));
-        } else {
+        } else if !app.bus.monitor_started.swap(true, Ordering::Relaxed) {
             tokio::spawn(monitor(app.clone(), device.to_string()));
         }
     }
@@ -342,13 +349,12 @@ fn answers(model: &Model, m: &Msg) -> Vec<(u8, u8, Vec<u8>)> {
     if Some(to) == audio {
         let board = model.devices.get(BOARD_AUDIO).map(|d| &d.live);
         let status = board.map(|l| l.volume.unwrap_or(0) | if l.muted == Some(true) { 0x80 } else { 0 }).unwrap_or(0);
+        // The model already applied a System Audio Mode Request to this flag.
+        let system_audio = u8::from(board.and_then(|l| l.system_audio).unwrap_or(false));
         match op {
             GIVE_AUDIO_STATUS => out.push((to, from, vec![REPORT_AUDIO_STATUS, status])),
-            GIVE_SYSTEM_AUDIO_MODE_STATUS => out.push((to, from, vec![SYSTEM_AUDIO_MODE_STATUS, 1])),
-            SYSTEM_AUDIO_MODE_REQUEST => {
-                let on = u8::from(!m.params().is_empty());
-                out.push((to, LA_BROADCAST, vec![SET_SYSTEM_AUDIO_MODE, on]));
-            }
+            GIVE_SYSTEM_AUDIO_MODE_STATUS => out.push((to, from, vec![SYSTEM_AUDIO_MODE_STATUS, system_audio])),
+            SYSTEM_AUDIO_MODE_REQUEST => out.push((to, LA_BROADCAST, vec![SET_SYSTEM_AUDIO_MODE, system_audio])),
             INITIATE_ARC => out.push((to, from, vec![REPORT_ARC_INITIATED])),
             TERMINATE_ARC => out.push((to, from, vec![REPORT_ARC_TERMINATED])),
             GIVE_DEVICE_POWER_STATUS => out.push((to, from, vec![REPORT_POWER_STATUS, POWER_ON])),
@@ -376,9 +382,10 @@ fn update_addresses(app: &Arc<App>, adapter: &Adapter) {
     let las = adapter.log_addrs().map(|l| l.claimed()).unwrap_or_default();
     let cfg = app.cfg();
     let caps = app.bus.caps.load(Ordering::Relaxed);
-    let (substitute, was_valid) = {
+    let (substitute, was_valid, had_las) = {
         let mut model = app.model.lock().unwrap();
         let was_valid = model.own_phys != PHYS_INVALID;
+        let had_las = !model.own_las.is_empty();
         if phys != PHYS_INVALID {
             model.own_phys = phys;
             model.phys_substituted = false;
@@ -392,7 +399,7 @@ fn update_addresses(app: &Arc<App>, adapter: &Adapter) {
         model.own_las = las.clone();
         let wanted = parse_phys(&cfg.cec.physical_address).or(model.learned.last_phys);
         let substitute = (phys == PHYS_INVALID && caps & CAPS_PHYS_ADDR != 0).then_some(wanted).flatten();
-        (substitute, was_valid)
+        (substitute, was_valid, had_las)
     };
     if let Some(&la) = las.first() {
         app.bus.own_la.store(la, Ordering::Relaxed);
@@ -426,7 +433,8 @@ fn update_addresses(app: &Arc<App>, adapter: &Adapter) {
         app.clear_problem("hpd");
     }
     log::info!("CEC addresses: physical {}, logical {las:?}", if valid { phys_to_string(phys) } else { "none".into() });
-    if valid && !was_valid {
+    // The claim finishes after `claim()` returns: scan once the board has an address.
+    if (valid && !was_valid) || (!las.is_empty() && !had_las) {
         app.bus.rescan.notify_one();
     }
     app.notify();
@@ -440,8 +448,8 @@ async fn rescan(app: Arc<App>) {
             _ = app.bus.rescan.notified() => {}
             _ = tokio::time::sleep(Duration::from_secs(600)) => {}
         }
-        if !app.bus.is_up() {
-            continue;
+        if !app.bus.is_up() || app.model.lock().unwrap().own_las.is_empty() {
+            continue; // scanned again when the claim finishes
         }
         for la in 0..LA_BROADCAST {
             if app.model.lock().unwrap().own_las.contains(&la) {
@@ -488,8 +496,9 @@ pub async fn probe(app: Arc<App>, la: u8) {
         request(&app, la, &[GIVE_PHYSICAL_ADDR], REPORT_PHYSICAL_ADDR).await.ok().and_then(|m| phys_param(m.params()));
     let osd_name = request(&app, la, &[GIVE_OSD_NAME], SET_OSD_NAME)
         .await
+        .ok()
         .map(|m| String::from_utf8_lossy(m.params()).trim().to_string())
-        .unwrap_or_else(|_| kind_of(la).replace('_', " "));
+        .filter(|n| !n.is_empty());
     let vendor =
         request(&app, la, &[GIVE_DEVICE_VENDOR_ID], DEVICE_VENDOR_ID).await.ok().and_then(|m| match m.params() {
             [a, b, c, ..] => Some(u32::from_be_bytes([0, *a, *b, *c])),
@@ -517,15 +526,22 @@ async fn probe_cap(app: &App, id: &str, la: u8, ask: &[u8], reply: u8, cap: &str
     }
 }
 
-/// CEC 2.0 "Set Audio Volume Level": set the current level again; no Feature Abort means
-/// the receiver supports it.
+/// CEC 2.0 "Set Audio Volume Level" support, from Report Features. CEC 1.4 receivers do
+/// not answer: steps only.
 async fn probe_absolute_volume(app: &App, id: &str, la: u8) {
-    let level = app.model.lock().unwrap().devices.get(id).and_then(|d| d.live.volume);
-    let Some(level) = level else { return };
-    // Aborted, or not reachable: steps only.
-    if let Err(CecError::NoResponse) = request(app, la, &[SET_AUDIO_VOLUME_LEVEL, level], FEATURE_ABORT).await {
-        app.model.lock().unwrap().confirm_cap(id, "volume_absolute");
+    if let Ok(m) = request(app, la, &[GIVE_FEATURES], REPORT_FEATURES).await {
+        if has_set_audio_volume_level(m.params()) {
+            app.model.lock().unwrap().confirm_cap(id, "volume_absolute");
+        }
     }
+}
+
+/// Report Features operands: CEC version, all device types, RC profile (bytes with bit 7
+/// set continue), device features. Bit 0 of the first device features byte is
+/// "has Set Audio Volume Level" (CEC_OP_FEAT_DEV_HAS_SET_AUDIO_VOLUME_LEVEL).
+fn has_set_audio_volume_level(params: &[u8]) -> bool {
+    let rc_profile = params.iter().skip(2).position(|b| b & 0x80 == 0);
+    rc_profile.and_then(|i| params.get(2 + i + 1)).is_some_and(|features| features & 0x01 != 0)
 }
 
 /// Second handle in monitor mode: messages between other devices (design 8.1).
@@ -570,6 +586,15 @@ mod tests {
         assert!(answers(&model, &msg(0, 4, &[FEATURE_ABORT, 0x8f, 0])).is_empty());
         let stream = answers(&model, &msg(0, 15, &[SET_STREAM_PATH, 0x20, 0x00]));
         assert_eq!(stream, vec![(4, 15, vec![ACTIVE_SOURCE, 0x20, 0x00])]);
+    }
+
+    #[test]
+    fn report_features_volume_level_flag() {
+        // CEC 2.0, audio system, RC profile byte, device features with bit 0 set.
+        assert!(has_set_audio_volume_level(&[6, 0x08, 0x00, 0x01]));
+        // Two RC profile bytes (bit 7 continues), feature bit not set.
+        assert!(!has_set_audio_volume_level(&[6, 0x08, 0x80, 0x00, 0x02]));
+        assert!(!has_set_audio_volume_level(&[6, 0x08]));
     }
 
     #[test]

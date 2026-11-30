@@ -55,8 +55,26 @@ const base = location.pathname.replace(/\/$/, "");
 const api = (p) => base + p;
 let snap = null;
 
+// API token (http.token): asked once, kept in this browser only.
+function token() {
+  try { return localStorage.getItem("token") || ""; } catch (e) { return ""; }
+}
+
+async function call(path, options = {}) {
+  const headers = { "Content-Type": "application/json", ...(token() ? { Authorization: "Bearer " + token() } : {}) };
+  const r = await fetch(api(path), { ...options, headers });
+  if (r.status === 401) {
+    const t = prompt("API token (http.token)");
+    if (t) {
+      try { localStorage.setItem("token", t); } catch (e) {}
+      location.reload();
+    }
+  }
+  return r;
+}
+
 async function post(path, body) {
-  const r = await fetch(api(path), { method: "POST", headers: { "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+  const r = await call(path, { method: "POST", body: body ? JSON.stringify(body) : undefined });
   return r.headers.get("content-type")?.includes("json") ? r.json() : null;
 }
 
@@ -82,7 +100,7 @@ function deviceRow(d, st) {
     `<option value="${esc(o.id)}" ${snap.state.bus.source === o.id ? "selected" : ""}>${esc(o.name)}</option>`).join("")}</select>`);
   if (c.system_audio) parts.push(`<button onclick="apply('${d.id}',{system_audio:'${s.system_audio === "on" ? "off" : "on"}'})">System audio ${s.system_audio === "on" ? "off" : "on"}</button>`);
   if (c.volume) parts.push(`<button onclick="apply('${d.id}',{volume:'down'})">Vol -</button><button onclick="apply('${d.id}',{volume:'up'})">Vol +</button><button onclick="apply('${d.id}',{volume:'mute'})">Mute</button>`);
-  if (c.audio_input) parts.push(`<select onchange="apply('${d.id}',{audio_input:this.value})"><option>Audio input</option>${c.audio_input.options.map((o) => `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join("")}</select>`);
+  if (c.audio_input) parts.push(`<select onchange="apply('${d.id}',{audio_input:this.value})"><option value="" disabled selected>Audio input</option>${c.audio_input.options.map((o) => `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join("")}</select>`);
   const power = s.power ? `<span class="badge ${s.power === "on" ? "on" : "off"}">${esc(s.power)}</span>` : "";
   const online = d.id === "bus" ? "" : `<span class="badge ${s.online ? "on" : "off"}">${s.online ? "online" : "offline"}</span>`;
   const vol = s.volume != null ? `<span class="muted">volume ${s.volume}${s.muted ? " (muted)" : ""}</span>` : "";
@@ -92,7 +110,7 @@ function deviceRow(d, st) {
 }
 
 async function load() {
-  snap = await (await fetch(api("/api/state"))).json();
+  snap = await (await call("/api/state")).json();
   document.getElementById("name").textContent = snap.info.name;
   document.getElementById("sub").textContent = `${snap.info.node} - version ${snap.info.version} - HDMI address ${snap.state.bus.physical_address || "none"}`;
   document.getElementById("devices").innerHTML = snap.devices.map((d) => deviceRow(d, snap.state.devices[d.id])).join("") || "No devices yet.";
@@ -126,7 +144,7 @@ function forget(id) {
 }
 
 document.getElementById("inputNo").innerHTML = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `<option>${n}</option>`).join("");
-const events = new EventSource(api("/api/events"));
+const events = new EventSource(api("/api/events") + (token() ? "?token=" + encodeURIComponent(token()) : ""));
 events.onmessage = (m) => {
   const log = document.getElementById("log");
   log.insertAdjacentHTML("afterbegin", `<div>${new Date().toLocaleTimeString()} ${esc(m.data)}</div>`);

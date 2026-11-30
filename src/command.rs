@@ -74,17 +74,27 @@ pub async fn apply_target(
     origin: &str,
     timeout: Duration,
 ) -> (Vec<FieldResult>, Vec<(usize, Confirm)>) {
+    // Before waiting for the device: a newer level stops the steps toward an older one.
+    let generation = matches!(t.volume, Some(Volume::Level(_)))
+        .then(|| app.model.lock().unwrap().next_volume_generation(&t.device))
+        .unwrap_or(0);
     let lock = app.device_lock(&t.device);
     let _guard = lock.lock().await;
     let mut results = Vec::new();
     let mut confirms = Vec::new();
     for (field, value) in t.fields() {
-        match apply_field(app, &t.device, field, &value, origin, timeout).await {
-            Ok((value, Some(confirm))) if field == "power" && value == json!("on") => {
-                // Devices ignore most commands while they start: wait before the next field.
+        match apply_with_retry(app, &t.device, field, &value, origin, timeout, generation).await {
+            Ok((value, Some(mut confirm))) if field == "power" && value == json!("on") => {
+                // Devices ignore most commands while they start: wait for "on" or the settle
+                // time before the next field; the confirmation keeps running after that.
                 let settle = Duration::from_millis(quirk(app, &t.device).power_settle_ms);
-                let confirmed = tokio::time::timeout(settle.max(timeout), confirm).await.unwrap_or(false);
-                results.push(FieldResult::ok(&t.device, field, value, confirmed));
+                tokio::select! {
+                    confirmed = &mut confirm => results.push(FieldResult::ok(&t.device, field, value, confirmed)),
+                    _ = tokio::time::sleep(settle) => {
+                        confirms.push((results.len(), confirm));
+                        results.push(FieldResult::ok(&t.device, field, value, false));
+                    }
+                }
             }
             Ok((value, confirm)) => {
                 if let Some(c) = confirm {
@@ -103,6 +113,39 @@ pub async fn apply_target(
 }
 
 type FieldError = (&'static str, String);
+
+/// Fields that may be sent again without changing the result (design 3.6): not toggles,
+/// steps or keys.
+fn safe_to_repeat(field: &str, value: &Value) -> bool {
+    match field {
+        "power" => value != &json!("toggle"),
+        "source" | "audio_input" | "system_audio" => true,
+        "volume" => value.is_number(),
+        _ => false,
+    }
+}
+
+/// Up to 2 retries of safe fields when the bus did not acknowledge.
+async fn apply_with_retry(
+    app: &Arc<App>,
+    device: &str,
+    field: &str,
+    value: &Value,
+    origin: &str,
+    timeout: Duration,
+    generation: u64,
+) -> Result<(Value, Option<Confirm>), FieldError> {
+    let mut attempt = 0;
+    loop {
+        let result = apply_field(app, device, field, value, origin, timeout, generation).await;
+        let transient = matches!(&result, Err(("nack" | "busy", _)));
+        if !transient || attempt == 2 || !safe_to_repeat(field, value) {
+            return result;
+        }
+        attempt += 1;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
 
 fn cec_err(e: CecError) -> FieldError {
     (e.code(), e.message())
@@ -151,6 +194,7 @@ async fn apply_field(
     value: &Value,
     origin: &str,
     timeout: Duration,
+    generation: u64,
 ) -> Result<(Value, Option<Confirm>), FieldError> {
     if !app.model.lock().unwrap().devices.contains_key(device) && device != BUS {
         return Err(("unknown_device", format!("No device \"{device}\"")));
@@ -188,7 +232,7 @@ async fn apply_field(
                 .ok_or_else(|| invalid(format!("unknown source \"{text}\"")))?;
             app.model.lock().unwrap().expect(BUS, "source", json!(text), origin, settle);
             set_source(app, text, phys).await.map_err(cec_err)?;
-            let confirm = (text != "board").then(|| confirm_source(app.clone(), text.to_string(), timeout));
+            let confirm = (text != "board").then(|| confirm_source(app.clone(), text.to_string(), phys, timeout));
             Ok((json!(text), confirm))
         }
         "audio_input" => {
@@ -222,8 +266,15 @@ async fn apply_field(
         "volume" => {
             let la = la_of(app, device)?;
             let volume: Volume = serde_json::from_value(value.clone()).map_err(|_| invalid("bad volume"))?;
-            set_volume(app, device, la, &volume).await.map_err(cec_err)?;
-            let confirm = confirm_volume(app.clone(), la, timeout);
+            let level = match volume {
+                Volume::Level(l) => Some(l.min(100)),
+                Volume::Step(_) => None,
+            };
+            if let Some(l) = level {
+                app.model.lock().unwrap().expect(device, "volume", json!(l), origin, settle);
+            }
+            set_volume(app, device, la, &volume, generation).await.map_err(cec_err)?;
+            let confirm = confirm_volume(app.clone(), la, level, timeout);
             Ok((value.clone(), Some(confirm)))
         }
         "key" => {
@@ -287,15 +338,16 @@ async fn set_source(app: &App, id: &str, phys: u16) -> Result<(), CecError> {
     }
 }
 
-/// System Audio Mode Request with the address of the current source (the board when
-/// unknown), so the receiver turns on and selects that input without waking the TV.
+/// System Audio Mode Request with the board's address (the current source only when the
+/// board has none), so the receiver turns on and plays the board without waking the TV
+/// (design 8.5).
 async fn system_audio(app: &App, la: u8, on: bool) -> Result<(), CecError> {
     let data = if on {
-        let (source, own) = {
+        let phys = {
             let m = app.model.lock().unwrap();
-            (m.source, m.own_phys)
+            Some(m.own_phys).filter(|&p| p != crate::catalog::PHYS_INVALID).or(m.source).unwrap_or(0)
         };
-        let [hi, lo] = source.unwrap_or(own).to_be_bytes();
+        let [hi, lo] = phys.to_be_bytes();
         vec![SYSTEM_AUDIO_MODE_REQUEST, hi, lo]
     } else {
         vec![SYSTEM_AUDIO_MODE_REQUEST]
@@ -322,8 +374,9 @@ async fn audio_status(app: &App, la: u8) -> Option<(u8, bool)> {
 }
 
 /// A level becomes Set Audio Volume Level when the receiver supports it, else up/down steps
-/// at most 4 per second. A newer level for the same device stops the steps toward an older one.
-async fn set_volume(app: &App, device: &str, la: u8, volume: &Volume) -> Result<(), CecError> {
+/// at most 4 per second. A newer level for the same device stops the steps toward an older
+/// one (`generation`).
+async fn set_volume(app: &App, device: &str, la: u8, volume: &Volume, generation: u64) -> Result<(), CecError> {
     let code = match volume {
         Volume::Step(s) if s == "up" => 0x41,
         Volume::Step(s) if s == "down" => 0x42,
@@ -348,13 +401,20 @@ async fn set_volume(app: &App, device: &str, la: u8, volume: &Volume) -> Result<
             if absolute {
                 return bus::send(app, la, &[SET_AUDIO_VOLUME_LEVEL, level]).await;
             }
-            let generation = app.model.lock().unwrap().next_volume_generation(device);
+            let mut last: Option<(u8, bool)> = None;
             for _ in 0..100 {
                 let Some((now, _)) = audio_status(app, la).await else { break };
-                if now.abs_diff(level) <= 1 || app.model.lock().unwrap().volume_generation(device) != generation {
+                let up = now < level;
+                // Reached, overshot (the direction flipped), stuck, or a newer level came.
+                let stuck = last.is_some_and(|(prev, prev_up)| prev == now || prev_up != up);
+                if now.abs_diff(level) <= 1
+                    || stuck
+                    || app.model.lock().unwrap().volume_generation(device) != generation
+                {
                     break;
                 }
-                bus::key(app, la, if now < level { 0x41 } else { 0x42 }, None).await?;
+                bus::key(app, la, if up { 0x41 } else { 0x42 }, None).await?;
+                last = Some((now, up));
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             return Ok(());
@@ -390,16 +450,25 @@ fn board_volume(app: &Arc<App>, value: &Value) -> Result<Value, FieldError> {
 
 // ---------------------------------------------------------------- confirmation
 
-/// Ask every second until `check` is true or the time is up.
-fn poll_until<F>(timeout: Duration, mut check: F) -> Confirm
+type Resend = Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>;
+
+/// Ask every second until `check` is true or the time is up. When the value has not
+/// arrived after 2 s, `resend` sends the command once more (design 3.6).
+fn poll_until<F>(timeout: Duration, mut check: F, resend: Option<Resend>) -> Confirm
 where
     F: FnMut() -> BoxFuture<'static, bool> + Send + 'static,
 {
     async move {
-        let end = Instant::now() + timeout;
-        while Instant::now() < end {
+        let start = Instant::now();
+        let mut resend = resend;
+        while start.elapsed() < timeout {
             if check().await {
                 return true;
+            }
+            if start.elapsed() >= Duration::from_secs(2) {
+                if let Some(r) = resend.take() {
+                    r().await;
+                }
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -411,7 +480,17 @@ where
 fn confirm_power(app: Arc<App>, device: String, la: u8, target: &'static str, timeout: Duration) -> Confirm {
     let resend_system_audio = device == "tv" && quirk(&app, &device).resend_system_audio_after_tv_on;
     async move {
-        let ok = poll_until(timeout, {
+        let resend: Resend = {
+            let app = app.clone();
+            Box::new(move || {
+                async move {
+                    let _ =
+                        if target == "on" { power_on(&app, la).await } else { bus::send(&app, la, &[STANDBY]).await };
+                }
+                .boxed()
+            })
+        };
+        let check = {
             let app = app.clone();
             move || {
                 let app = app.clone();
@@ -421,8 +500,8 @@ fn confirm_power(app: Arc<App>, device: String, la: u8, target: &'static str, ti
                 }
                 .boxed()
             }
-        })
-        .await;
+        };
+        let ok = poll_until(timeout, check, Some(resend)).await;
         if ok && target == "on" && resend_system_audio {
             // Samsung moves the sound to its own speakers after a CEC power on.
             let audio = app.model.lock().unwrap().la_of("audio");
@@ -435,8 +514,17 @@ fn confirm_power(app: Arc<App>, device: String, la: u8, target: &'static str, ti
     .boxed()
 }
 
-fn confirm_source(app: Arc<App>, id: String, timeout: Duration) -> Confirm {
-    poll_until(timeout, move || {
+fn confirm_source(app: Arc<App>, id: String, phys: u16, timeout: Duration) -> Confirm {
+    let resend: Resend = {
+        let (app, id) = (app.clone(), id.clone());
+        Box::new(move || {
+            async move {
+                let _ = set_source(&app, &id, phys).await;
+            }
+            .boxed()
+        })
+    };
+    let check = move || {
         let (app, id) = (app.clone(), id.clone());
         async move {
             if app.model.lock().unwrap().value(BUS, "source") == Some(json!(id)) {
@@ -446,25 +534,45 @@ fn confirm_source(app: Arc<App>, id: String, timeout: Duration) -> Confirm {
             app.model.lock().unwrap().value(BUS, "source") == Some(json!(id))
         }
         .boxed()
-    })
+    };
+    poll_until(timeout, check, Some(resend))
 }
 
 fn confirm_system_audio(app: Arc<App>, la: u8, on: bool, timeout: Duration) -> Confirm {
-    poll_until(timeout, move || {
+    let resend: Resend = {
+        let app = app.clone();
+        Box::new(move || {
+            async move {
+                let _ = system_audio(&app, la, on).await;
+            }
+            .boxed()
+        })
+    };
+    let check = move || {
         let app = app.clone();
         async move {
             let m = bus::request(&app, la, &[GIVE_SYSTEM_AUDIO_MODE_STATUS], SYSTEM_AUDIO_MODE_STATUS).await;
             m.ok().and_then(|m| m.params().first().copied()) == Some(u8::from(on))
         }
         .boxed()
-    })
+    };
+    poll_until(timeout, check, Some(resend))
 }
 
-fn confirm_volume(app: Arc<App>, la: u8, timeout: Duration) -> Confirm {
-    poll_until(timeout.min(Duration::from_secs(2)), move || {
+/// Confirmed when the receiver reports the level (within one step); for steps, any report.
+fn confirm_volume(app: Arc<App>, la: u8, level: Option<u8>, timeout: Duration) -> Confirm {
+    let check = move || {
         let app = app.clone();
-        async move { audio_status(&app, la).await.is_some() }.boxed()
-    })
+        async move {
+            match (audio_status(&app, la).await, level) {
+                (Some((now, _)), Some(want)) => now.abs_diff(want) <= 1,
+                (Some(_), None) => true,
+                (None, _) => false,
+            }
+        }
+        .boxed()
+    };
+    poll_until(timeout, check, None)
 }
 
 // ---------------------------------------------------------------- reading

@@ -96,13 +96,17 @@ pub struct Model {
     pub catalog_dirty: bool,
 }
 
-/// Identity found by probing a logical address.
+/// Identity found by probing a logical address. `osd_name` is `None` when the device did
+/// not answer (often in standby).
 pub struct Found {
     pub la: u8,
     pub phys: Option<u16>,
-    pub osd_name: String,
+    pub osd_name: Option<String>,
     pub vendor: Option<u32>,
 }
+
+/// Fingerprints of devices that did not tell their name start with this.
+const UNNAMED: &str = "?";
 
 impl Model {
     pub fn load(path: &std::path::Path) -> Model {
@@ -116,9 +120,10 @@ impl Model {
         }
     }
 
-    pub fn save(&self, path: &std::path::Path) {
+    /// Content of devices.json.
+    pub fn to_json(&self) -> String {
         let devices = self.devices.values().filter(|d| d.id != BOARD_AUDIO).cloned().collect();
-        crate::store::save(path, &Saved { devices, learned: self.learned.clone() });
+        serde_json::to_string_pretty(&Saved { devices, learned: self.learned.clone() }).unwrap_or_default()
     }
 
     pub fn id_of(&self, la: u8) -> Option<String> {
@@ -132,11 +137,16 @@ impl Model {
     /// Bind a probed logical address to a stable device id (design section 4).
     pub fn bind(&mut self, f: Found) -> String {
         let kind = kind_of(f.la).to_string();
-        let fingerprint = format!("{:06X}|{}|{kind}", f.vendor.unwrap_or(0xffffff), f.osd_name);
+        let fingerprint = match &f.osd_name {
+            Some(name) => format!("{:06X}|{name}|{kind}", f.vendor.unwrap_or(0xffffff)),
+            None => format!("{UNNAMED}|{kind}|{:04x}", f.phys.unwrap_or(PHYS_INVALID)),
+        };
         let id = match f.la {
             LA_TV => "tv".to_string(),
             LA_AUDIO_SYSTEM => "audio".to_string(),
-            _ => self.find_by_fingerprint(&fingerprint, f.phys).unwrap_or_else(|| self.new_id(&kind, &fingerprint)),
+            _ => self
+                .find_by_fingerprint(&fingerprint, &kind, f.la, f.phys)
+                .unwrap_or_else(|| self.new_id(&kind, &fingerprint)),
         };
         for d in self.devices.values_mut().filter(|d| d.live.la == Some(f.la) && d.id != id) {
             d.live.la = None;
@@ -146,12 +156,18 @@ impl Model {
             self.catalog_dirty = true;
             Dev { id: id.clone(), kind: kind.clone(), caps: baseline(&kind), ..Default::default() }
         });
-        if dev.osd_name != f.osd_name || dev.vendor != f.vendor || dev.fingerprint != fingerprint {
-            self.catalog_dirty = true;
+        // A device that did not tell its name keeps the name and fingerprint it had.
+        if let Some(name) = f.osd_name {
+            if dev.osd_name != name || dev.vendor != f.vendor || dev.fingerprint != fingerprint {
+                self.catalog_dirty = true;
+            }
+            dev.osd_name = name;
+            dev.vendor = f.vendor;
+            dev.fingerprint = fingerprint;
+        } else if dev.fingerprint.is_empty() {
+            dev.osd_name = kind.replace('_', " ");
+            dev.fingerprint = fingerprint;
         }
-        dev.osd_name = f.osd_name;
-        dev.vendor = f.vendor;
-        dev.fingerprint = fingerprint;
         dev.phys = f.phys.or(dev.phys);
         dev.live.la = Some(f.la);
         dev.live.online = true;
@@ -159,9 +175,17 @@ impl Model {
         id
     }
 
-    fn find_by_fingerprint(&self, fp: &str, phys: Option<u16>) -> Option<String> {
-        let free: Vec<&Dev> = self.devices.values().filter(|d| d.fingerprint == fp && d.live.la.is_none()).collect();
-        free.iter().find(|d| d.phys == phys).or(free.first()).map(|d| d.id.clone())
+    /// A device with this fingerprint that is not answering at another address. A device
+    /// that once did not tell its name matches by kind and physical address.
+    fn find_by_fingerprint(&self, fp: &str, kind: &str, la: u8, phys: Option<u16>) -> Option<String> {
+        let free = |d: &&Dev| d.live.la.is_none() || d.live.la == Some(la) || !d.live.online;
+        let exact: Vec<&Dev> = self.devices.values().filter(|d| d.fingerprint == fp).filter(free).collect();
+        let by_place = || {
+            self.devices.values().filter(free).find(|d| {
+                d.kind == kind && d.phys == phys && (fp.starts_with(UNNAMED) || d.fingerprint.starts_with(UNNAMED))
+            })
+        };
+        exact.iter().find(|d| d.phys == phys).or(exact.first()).copied().or_else(by_place).map(|d| d.id.clone())
     }
 
     fn new_id(&self, kind: &str, fp: &str) -> String {
@@ -269,13 +293,21 @@ impl Model {
                 self.board_active = false;
                 ids.iter().flat_map(|id| self.set_power(id, "standby", 1)).collect()
             }
-            STANDBY => {
+            STANDBY if self.own_las.contains(&m.destination()) => {
                 self.board_active = false;
-                Vec::new() // to the board itself
+                Vec::new()
             }
-            IMAGE_VIEW_ON | TEXT_VIEW_ON => self.set_power("tv", "on", 1),
+            STANDBY => match self.id_of(m.destination()) {
+                Some(id) => self.set_power(&id, "standby", 1), // seen in monitor mode
+                None => Vec::new(),
+            },
+            // Turning on, until a power report confirms it (design 7.4).
+            IMAGE_VIEW_ON | TEXT_VIEW_ON => self.set_power("tv", "transition", 1),
             ACTIVE_SOURCE | SET_STREAM_PATH | ROUTING_INFORMATION => self.set_source(phys_param(p)),
             ROUTING_CHANGE if p.len() >= 4 => self.set_source(phys_param(&p[2..])),
+            SYSTEM_AUDIO_MODE_REQUEST if m.destination() == LA_AUDIO_SYSTEM && self.has_board_audio() => {
+                self.set_field(BOARD_AUDIO, "system_audio", json!(if p.is_empty() { "off" } else { "on" }))
+            }
             SET_SYSTEM_AUDIO_MODE | SYSTEM_AUDIO_MODE_STATUS if !p.is_empty() => {
                 self.set_field("audio", "system_audio", json!(if p[0] == 1 { "on" } else { "off" }))
             }
@@ -284,15 +316,12 @@ impl Model {
                 self.set_volume(&id, p[0])
             }
             USER_CONTROL_PRESSED if !p.is_empty() => {
-                let dev = if m.destination() == LA_AUDIO_SYSTEM && self.devices.contains_key(BOARD_AUDIO) {
-                    BOARD_AUDIO.to_string()
-                } else {
-                    from_id.unwrap_or_else(|| kind_of(from).to_string())
-                };
+                let dev = self.key_device(m, from_id);
                 self.key_pressed(&dev, from, p[0])
             }
             USER_CONTROL_RELEASED => {
-                if let Some(d) = from_id.and_then(|id| self.devices.get_mut(&id)) {
+                let dev = self.key_device(m, from_id);
+                if let Some(d) = self.devices.get_mut(&dev) {
                     d.live.held_key = None;
                 }
                 Vec::new()
@@ -311,6 +340,20 @@ impl Model {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Keys sent to the virtual audio system belong to it; others to the sender.
+    fn key_device(&self, m: &Msg, from_id: Option<String>) -> String {
+        if m.destination() == LA_AUDIO_SYSTEM && self.has_board_audio() {
+            BOARD_AUDIO.to_string()
+        } else {
+            from_id.unwrap_or_else(|| kind_of(m.initiator()).to_string())
+        }
+    }
+
+    /// The virtual audio system exists only while the board holds logical address 5.
+    pub fn has_board_audio(&self) -> bool {
+        self.devices.contains_key(BOARD_AUDIO) && self.own_las.contains(&LA_AUDIO_SYSTEM)
     }
 
     fn set_power(&mut self, id: &str, value: &str, needed: u8) -> Vec<Event> {
@@ -464,7 +507,7 @@ impl Model {
             vendor: None,
             capabilities: Capabilities { source: Some(Options { options }), ..Default::default() },
         };
-        let devices = self.devices.values().map(|d| {
+        let devices = self.visible().map(|d| {
             let mut caps = d.caps.clone();
             if d.id == "audio" && !self.learned.audio_inputs.is_empty() {
                 caps.audio_input = Some(Options { options: self.learned.audio_inputs.clone() });
@@ -480,11 +523,14 @@ impl Model {
         peerlink::Devices { devices: std::iter::once(bus).chain(devices).collect() }
     }
 
+    fn visible(&self) -> impl Iterator<Item = &Dev> {
+        self.devices.values().filter(|d| d.id != BOARD_AUDIO || self.has_board_audio())
+    }
+
     /// The `state` topic.
     pub fn state(&self, online: bool) -> peerlink::State {
         let devices = self
-            .devices
-            .values()
+            .visible()
             .map(|d| {
                 let l = &d.live;
                 let state = peerlink::DeviceState {
@@ -597,21 +643,53 @@ mod tests {
     }
 
     fn model() -> Model {
-        let mut m = Model { own_phys: 0x2000, ..Default::default() };
-        m.bind(Found { la: 0, phys: Some(0), osd_name: "TV".into(), vendor: Some(crate::quirks::LG) });
-        m.bind(Found { la: 5, phys: Some(0x1000), osd_name: "AVR".into(), vendor: None });
+        let mut m = Model { own_phys: 0x2000, own_las: vec![4], ..Default::default() };
+        m.bind(Found { la: 0, phys: Some(0), osd_name: Some("TV".into()), vendor: Some(crate::quirks::LG) });
+        m.bind(Found { la: 5, phys: Some(0x1000), osd_name: Some("AVR".into()), vendor: None });
         m
+    }
+
+    fn found(la: u8, phys: u16, name: Option<&str>) -> Found {
+        Found { la, phys: Some(phys), osd_name: name.map(String::from), vendor: name.map(|_| 0x10fa) }
     }
 
     #[test]
     fn stable_ids_survive_a_new_logical_address() {
         let mut m = model();
-        let a = m.bind(Found { la: 4, phys: Some(0x3000), osd_name: "Apple TV".into(), vendor: Some(0x10fa) });
-        m.devices.get_mut(&a).unwrap().live.la = None; // unplugged
-        let b = m.bind(Found { la: 8, phys: Some(0x4000), osd_name: "Apple TV".into(), vendor: Some(0x10fa) });
+        let a = m.bind(found(8, 0x3000, Some("Apple TV")));
+        // Still bound to 8 but gone quiet, then answers at 11 on another port.
+        m.devices.get_mut(&a).unwrap().live.online = false;
+        let b = m.bind(found(11, 0x4000, Some("Apple TV")));
         assert_eq!(a, b);
         assert!(a.starts_with("playback_"));
-        assert_eq!(m.bind(Found { la: 0, phys: Some(0), osd_name: "Other".into(), vendor: None }), "tv");
+        assert_eq!(m.la_of(&a), Some(11));
+        assert_eq!(m.bind(Found { la: 0, phys: Some(0), osd_name: Some("Other".into()), vendor: None }), "tv");
+    }
+
+    #[test]
+    fn a_device_that_did_not_tell_its_name_keeps_one_id() {
+        let mut m = model();
+        let unnamed = m.bind(found(8, 0x3000, None));
+        m.devices.get_mut(&unnamed).unwrap().live.online = false;
+        let named = m.bind(found(8, 0x3000, Some("Apple TV")));
+        assert_eq!(unnamed, named);
+        assert_eq!(m.devices[&named].osd_name, "Apple TV");
+        m.devices.get_mut(&named).unwrap().live.online = false;
+        assert_eq!(m.bind(found(8, 0x3000, None)), named); // asleep again: same id, name kept
+        assert_eq!(m.devices[&named].osd_name, "Apple TV");
+    }
+
+    #[test]
+    fn virtual_audio_keys_release_on_the_same_device() {
+        let mut m = model();
+        m.own_las = vec![4, 5];
+        m.devices.insert(BOARD_AUDIO.into(), board_audio());
+        assert_eq!(m.on_message(&msg(0, 5, &[USER_CONTROL_PRESSED, 0x41]), |_| 1).len(), 1);
+        m.on_message(&msg(0, 5, &[USER_CONTROL_RELEASED]), |_| 1);
+        let ev = m.on_message(&msg(0, 5, &[USER_CONTROL_PRESSED, 0x41]), |_| 1);
+        assert_eq!(ev[0].device.as_deref(), Some(BOARD_AUDIO));
+        m.own_las = vec![4];
+        assert!(!m.catalog().devices.iter().any(|d| d.id == BOARD_AUDIO));
     }
 
     #[test]

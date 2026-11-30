@@ -13,7 +13,7 @@ With MQTT discovery, every CEC device becomes a Home Assistant device linked to 
 | Volume | number (receivers that accept a level), buttons volume up, down, mute |
 | Remote keys out | buttons for the keys in `ha.key_buttons` |
 | Remote keys in | event entity `remote_key` |
-| Gateway | button "Rescan devices" |
+| Gateway | sensor "Active source", binary_sensor "Setup problem" (diagnostic), button "Rescan devices" |
 
 Unique ids are `<node>_<device>_<capability>`, for example `bt2cec_ab12cd34_tv_power`.
 They never change. A device that is unplugged shows "unavailable" and comes back with the
@@ -86,6 +86,7 @@ Under `bluetooth-to-hdmi-cec/<node>/`:
 | `event` | no | Power, source, volume, key and session events |
 | `cmd` | no | Commands (JSON, see the design) |
 | `reply/<from>` | no | Replies |
+| `problems` | yes | Titles of current setup problems |
 | `key/<device>` | no | Remote keys for the HA event entities |
 | `ha/<device>/<field>` | no | Plain values from Home Assistant entities |
 

@@ -5,12 +5,15 @@ changes need a restart, and the UI says when.
 
 ## Environment
 
+Environment values win over `config.json` and are never written to it.
+
 | Variable | Meaning |
 | --- | --- |
 | `GATEWAY_NAME` | Name on the first start. Default: board model and HDMI port, for example "Raspberry Pi 4 Model B HDMI 1". |
 | `GATEWAY_ID` | Fixed id (at least 8 characters). Keeps the Home Assistant entities after a reinstall with an empty data folder. |
 | `CEC_DEVICE` | Adapter, default `/dev/cec0`. |
-| `HTTP_PORT` | Web UI and API port, default 8781. |
+| `HTTP_PORT` | Web UI and API port, default 8781. Only set here (the health check uses it); as a Home Assistant app it is always 8781. |
+| `INPUT_GID` | The host's `input` group id, so phone keys work for phones that connect after start. |
 | `MQTT_HOST`, `MQTT_PORT`, `MQTT_USERNAME`, `MQTT_PASSWORD` | Broker. As a Home Assistant app the broker comes from the Supervisor. |
 | `BT_ADAPTER` | Bluetooth adapter for pairing, default `hci0`. |
 | `PUID`, `PGID` | User the app runs as after start, default 1000. `RUN_AS_ROOT=1` keeps root. |
@@ -21,7 +24,8 @@ changes need a restart, and the UI says when.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `name` | board model and port | Gateway name |
-| `http.token` | empty | Bearer token for the API. Home Assistant ingress never needs it. |
+| `http.token` | empty | Bearer token for the API (the web UI asks for it once). Home Assistant ingress and `GET /api/info` never need it. |
+| `http.allowed_hosts` | `[]` | Host names the web UI may be opened with, besides IP addresses, `localhost` and `*.local` |
 | `cec.device_type` | `playback` | How the board shows up on the bus: `playback`, `recorder` or `tuner` |
 | `cec.physical_address` | empty | Address to use while the TV is off, for example `2.0.0.0`. Empty: the last address read from the TV. |
 | `cec.osd_name` | the name | Name in the TV's input list, at most 14 characters |

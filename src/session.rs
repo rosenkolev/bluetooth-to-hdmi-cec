@@ -1,13 +1,13 @@
 //! Sessions: change now, put back later (design 3.7).
 
-use crate::app::App;
+use crate::app::{now, App};
 use crate::catalog::BUS;
 use crate::command::{apply_target, read_value, run_targets};
 use futures_util::FutureExt;
 use peerlink::{Command, FieldResult, Reply, Target};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,7 @@ pub struct Held {
     pub field: String,
     /// Value before the session changed it; `None` when it could not be read.
     pub saved: Option<Value>,
-    /// Value the session set.
+    /// Value the session set last.
     pub set: Value,
     pub taken_over: bool,
 }
@@ -30,29 +30,37 @@ pub struct Session {
     pub owner: String,
     pub name: String,
     pub held: Vec<Held>,
-    /// TV power when the session started: the source is never restored when it was off.
+    /// TV power when the session started: the source is restored only when it was on.
     pub tv_was_on: Option<bool>,
-    #[serde(skip)]
-    pub restore_at: Option<Instant>,
+    /// Unix time of a pending delayed restore; kept across restarts (rule 9).
+    #[serde(default)]
+    pub restore_due: Option<u64>,
     #[serde(skip)]
     last_cmd: Vec<(String, Instant)>,
     #[serde(skip)]
     owner_offline_since: Option<Instant>,
 }
 
+#[derive(Default)]
 pub struct Sessions {
-    path: PathBuf,
     list: Vec<Session>,
+    /// Changed since the last write; the app's saver writes sessions.json.
+    dirty: bool,
 }
 
 impl Sessions {
     pub fn load(path: &Path) -> Sessions {
-        let list = crate::store::load(path).ok().flatten().unwrap_or_default();
-        Sessions { path: path.to_path_buf(), list }
+        Sessions { list: crate::store::load(path).ok().flatten().unwrap_or_default(), dirty: false }
     }
 
-    fn save(&self) {
-        crate::store::save(&self.path, &self.list);
+    /// Mark for saving; callers then call `App::request_save`.
+    fn changed(&mut self) {
+        self.dirty = true;
+    }
+
+    /// Content of sessions.json when it changed since the last call.
+    pub fn take_json(&mut self) -> Option<String> {
+        std::mem::take(&mut self.dirty).then(|| serde_json::to_string_pretty(&self.list).unwrap_or_default())
     }
 
     pub fn list(&self) -> Vec<Session> {
@@ -96,20 +104,21 @@ pub async fn start(app: &Arc<App>, cmd: &Command) -> Reply {
     {
         let mut sessions = app.sessions.lock().unwrap();
         match sessions.find(&owner, &name) {
-            Some(s) => s.restore_at = None, // started again during the restore delay
+            Some(s) => s.restore_due = None, // started again during the restore delay
             None if cmd.action == peerlink::Action::Apply => return unknown_session(cmd),
             None => sessions.list.push(Session {
                 owner: owner.clone(),
                 name: name.clone(),
                 held: Vec::new(),
                 tv_was_on: None,
-                restore_at: None,
+                restore_due: None,
                 last_cmd: Vec::new(),
                 owner_offline_since: None,
             }),
         }
     }
     let tv_was_on = read_value(app, "tv", "power").await.map(|v| v == json!("on"));
+    // Values before the first change of each field, read just before its target runs.
     let saved: Arc<Mutex<Vec<Held>>> = Arc::default();
     let results = run_targets(app, cmd, |t: &Target| {
         let (app, saved, owner, name) = (app.clone(), saved.clone(), owner.clone(), name.clone());
@@ -122,7 +131,7 @@ pub async fn start(app: &Arc<App>, cmd: &Command) -> Reply {
                         s.last_cmd.retain(|(d, _)| *d != t.device);
                         s.last_cmd.push((t.device.clone(), Instant::now()));
                         if s.held.iter().any(|h| h.device == t.device && h.field == field) {
-                            continue; // keeps its first saved value
+                            continue; // keeps its first saved value; `set` is updated below
                         }
                     }
                     sessions.first_saved(&t.device, field)
@@ -131,39 +140,47 @@ pub async fn start(app: &Arc<App>, cmd: &Command) -> Reply {
                     Some(v) => v,
                     None => read_value(&app, &t.device, field).await,
                 };
-                saved.lock().unwrap().push(Held {
+                let held = Held {
                     device: t.device.clone(),
                     field: field.into(),
                     saved: saved_value,
                     set: value,
                     taken_over: false,
-                });
+                };
+                saved.lock().unwrap().push(held);
             }
         }
         .boxed()
     })
     .await;
 
-    // Keep only what was applied, with the value really set (a toggle, a volume step).
-    let mut new: Vec<Held> = std::mem::take(&mut *saved.lock().unwrap());
-    new.retain_mut(|h| match results.iter().find(|r| r.device == h.device && r.field == h.field) {
-        Some(r) if r.ok => {
-            h.set = match h.field.as_str() {
-                "volume" => app.model.lock().unwrap().value(&h.device, "volume").unwrap_or(h.set.clone()),
-                _ => r.value.clone().unwrap_or(h.set.clone()),
-            };
-            true
-        }
-        _ => false,
-    });
+    // Record what was applied, with the value really set (a toggle, a volume step).
+    let new: Vec<Held> = std::mem::take(&mut *saved.lock().unwrap());
     {
+        let model = app.model.lock().unwrap();
         let mut sessions = app.sessions.lock().unwrap();
         if let Some(s) = sessions.find(&owner, &name) {
-            s.held.extend(new);
+            for r in results.iter().filter(|r| r.ok && restorable(&r.field)) {
+                let set = match r.field.as_str() {
+                    "volume" => model.value(&r.device, "volume").or(r.value.clone()),
+                    _ => r.value.clone(),
+                };
+                let Some(set) = set else { continue };
+                match s.held.iter_mut().find(|h| h.device == r.device && h.field == r.field) {
+                    Some(h) => h.set = set, // set again in the same session: the saved value stays
+                    None => {
+                        if let Some(mut h) = new.iter().find(|h| h.device == r.device && h.field == r.field).cloned() {
+                            h.set = set;
+                            s.held.push(h);
+                        }
+                    }
+                }
+            }
             s.tv_was_on = s.tv_was_on.or(tv_was_on);
         }
-        sessions.save();
+        sessions.changed();
     }
+    app.request_save();
     app.emit(vec![session_event(&owner, &name, "started", None, None)]);
     Reply::new(&cmd.id, Some(name), results)
 }
@@ -172,33 +189,68 @@ pub async fn end(app: &Arc<App>, cmd: &Command) -> Reply {
     let name = cmd.session.clone().unwrap_or_default();
     let restore = cmd.restore.unwrap_or(true);
     let delay = cmd.delay_secs.unwrap_or(0).min(3600);
-    let at = Instant::now() + Duration::from_secs(delay);
     {
         let mut sessions = app.sessions.lock().unwrap();
         let Some(s) = sessions.find(&cmd.from, &name) else { return unknown_session(cmd) };
         if !restore {
             sessions.list.retain(|s| !(s.owner == cmd.from && s.name == name));
-            sessions.save();
+            sessions.changed();
             drop(sessions);
+            app.request_save();
             app.emit(vec![session_event(&cmd.from, &name, "ended", None, None)]);
             return Reply::new(&cmd.id, Some(name), Vec::new());
         }
-        s.restore_at = Some(at);
-    }
-    if delay > 0 {
-        let (app, owner, session) = (app.clone(), cmd.from.clone(), name.clone());
-        tokio::spawn(async move {
-            let name = session;
-            tokio::time::sleep_until(at.into()).await;
-            let due = app.sessions.lock().unwrap().find(&owner, &name).is_some_and(|s| s.restore_at == Some(at));
-            if due {
-                restore_session(&app, &owner, &name).await;
-            }
-        });
-        return Reply::new(&cmd.id, Some(name), Vec::new());
+        if delay > 0 {
+            let due = now() + delay;
+            s.restore_due = Some(due);
+            sessions.changed();
+            drop(sessions);
+            app.request_save();
+            tokio::spawn(restore_when_due(app.clone(), cmd.from.clone(), name.clone(), due));
+            return Reply::new(&cmd.id, Some(name), Vec::new());
+        }
     }
     let results = restore_session(app, &cmd.from, &name).await;
     Reply::new(&cmd.id, Some(name), results)
+}
+
+/// Restore at `due` (unix time) unless the session was started again in the meantime.
+async fn restore_when_due(app: Arc<App>, owner: String, name: String, due: u64) {
+    tokio::time::sleep(Duration::from_secs(due.saturating_sub(now()))).await;
+    let still_due = app.sessions.lock().unwrap().find(&owner, &name).is_some_and(|s| s.restore_due == Some(due));
+    if still_due {
+        restore_session(&app, &owner, &name).await;
+    }
+}
+
+/// Why a held field is not put back, or `None` to restore it (design 3.7 rules 3 to 7).
+fn skip_reason(
+    h: &Held,
+    shared: bool,
+    tv_was_on: Option<bool>,
+    tv_to_standby: bool,
+    current: Option<&Value>,
+) -> Option<&'static str> {
+    let saved = h.saved.as_ref()?;
+    if h.taken_over {
+        return Some("taken_over");
+    }
+    if shared {
+        return Some("shared");
+    }
+    // Active Source and Set Stream Path wake many TVs: only when the TV was surely on.
+    if h.field == "source" && (tv_was_on != Some(true) || tv_to_standby) {
+        return Some("tv_off");
+    }
+    // Power goes back only to standby: a restore never turns a device on.
+    if h.field == "power" && saved != &json!("standby") {
+        return Some("stays");
+    }
+    // Changed without a CEC message (a receiver switched to its tuner): rule 4.
+    if current.is_some_and(|c| c != &h.set) {
+        return Some("taken_over");
+    }
+    None
 }
 
 /// Put back what the session changed and is still as the session left it.
@@ -207,9 +259,10 @@ async fn restore_session(app: &Arc<App>, owner: &str, name: &str) -> Vec<FieldRe
         let mut sessions = app.sessions.lock().unwrap();
         let Some(i) = sessions.list.iter().position(|s| s.owner == owner && s.name == name) else { return Vec::new() };
         let s = sessions.list.remove(i);
-        sessions.save();
+        sessions.changed();
         s
     };
+    app.request_save();
     let mut held = session.held.clone();
     held.sort_by_key(|h| RESTORE_ORDER.iter().position(|f| *f == h.field));
     let tv_to_standby =
@@ -225,27 +278,20 @@ async fn restore_session(app: &Arc<App>, owner: &str, name: &str) -> Vec<FieldRe
             ..Default::default()
         };
         let shared = app.sessions.lock().unwrap().held_by_others(owner, name, &h.device, &h.field);
-        let Some(saved) = h.saved.clone() else {
+        if h.saved.is_none() {
             results.push(skip("unknown"));
             continue;
-        };
-        if h.taken_over {
-            results.push(skip("taken_over"));
-            continue;
         }
-        if shared {
-            results.push(skip("shared"));
-            continue;
-        }
-        if h.field == "source" && (session.tv_was_on == Some(false) || tv_to_standby) {
-            results.push(skip("tv_off"));
+        if let Some(why) = skip_reason(&h, shared, session.tv_was_on, tv_to_standby, None) {
+            results.push(skip(why));
             continue;
         }
         let current = read_value(app, &h.device, &h.field).await;
-        if current.is_some() && current.as_ref() != Some(&h.set) {
-            results.push(skip("taken_over")); // changed without a CEC message (design 3.7 rule 4)
+        if let Some(why) = skip_reason(&h, shared, session.tv_was_on, tv_to_standby, current.as_ref()) {
+            results.push(skip(why));
             continue;
         }
+        let saved = h.saved.clone().unwrap_or_default();
         if current.as_ref() == Some(&saved) {
             results.push(FieldResult { restored: Some(true), ..FieldResult::ok(&h.device, &h.field, saved, true) });
             continue;
@@ -290,8 +336,19 @@ fn session_event(owner: &str, name: &str, what: &str, device: Option<&str>, fiel
 }
 
 /// Watches bus events for takeovers (design 3.7 rules 2 and 3) and owners that went away
-/// (rule 8).
+/// (rule 8). Delayed restores saved before a restart are scheduled again.
 pub async fn run(app: Arc<App>) {
+    let pending: Vec<(String, String, u64)> = app
+        .sessions
+        .lock()
+        .unwrap()
+        .list
+        .iter()
+        .filter_map(|s| s.restore_due.map(|due| (s.owner.clone(), s.name.clone(), due)))
+        .collect();
+    for (owner, name, due) in pending {
+        tokio::spawn(restore_when_due(app.clone(), owner, name, due));
+    }
     let mut events = app.events.subscribe();
     let mut tick = tokio::time::interval(Duration::from_secs(30));
     loop {
@@ -344,7 +401,9 @@ fn takeover(app: &App, e: &peerlink::Event) -> Vec<peerlink::Event> {
         }
     }
     if !out.is_empty() {
-        sessions.save();
+        sessions.changed();
+        drop(sessions);
+        app.request_save();
     }
     out
 }
@@ -374,23 +433,23 @@ async fn orphans(app: &Arc<App>) {
 mod tests {
     use super::*;
 
+    fn held(device: &str, field: &str, saved: Value, set: Value) -> Held {
+        Held { device: device.into(), field: field.into(), saved: Some(saved), set, taken_over: false }
+    }
+
     fn app_with_session(last_cmd_ago: Duration) -> Arc<App> {
         let dir = std::env::temp_dir().join(format!("b2c-session-{}-{}", std::process::id(), crate::app::now_millis()));
         std::fs::create_dir_all(&dir).unwrap();
         let app = App::new(dir, crate::config::Config::default());
-        let held = |device: &str, field: &str, set: Value| Held {
-            device: device.into(),
-            field: field.into(),
-            saved: Some(json!("x")),
-            set,
-            taken_over: false,
-        };
         app.sessions.lock().unwrap().list.push(Session {
             owner: "speaker".into(),
             name: "main".into(),
-            held: vec![held("audio", "power", json!("on")), held(BUS, "source", json!("board"))],
+            held: vec![
+                held("audio", "power", json!("standby"), json!("on")),
+                held(BUS, "source", json!("tv"), json!("board")),
+            ],
             tv_was_on: Some(false),
-            restore_at: None,
+            restore_due: None,
             last_cmd: vec![
                 ("audio".into(), Instant::now() - last_cmd_ago),
                 (BUS.into(), Instant::now() - last_cmd_ago),
@@ -422,6 +481,7 @@ mod tests {
         assert!(takeover(&app, &ev(BUS, "source", json!("board"), "cec")).is_empty()); // same value
         assert_eq!(takeover(&app, &ev(BUS, "source", json!("tv"), "cec")).len(), 1);
         assert_eq!(taken(&app), ["source"]);
+        assert!(app.sessions.lock().unwrap().take_json().is_some());
     }
 
     #[test]
@@ -437,5 +497,21 @@ mod tests {
         assert_eq!(taken(&app), ["power"]);
         let target = target_for("audio", "volume", json!(30));
         assert_eq!(target.volume, Some(peerlink::Volume::Level(30)));
+    }
+
+    #[test]
+    fn restore_rules() {
+        let volume = held("audio", "volume", json!(30), json!(50));
+        assert_eq!(skip_reason(&volume, false, Some(true), false, Some(&json!(50))), None);
+        // Set again in the session to 50: a report of 50 is still the session's value.
+        assert_eq!(skip_reason(&volume, false, Some(true), false, Some(&json!(40))), Some("taken_over"));
+        assert_eq!(skip_reason(&volume, true, Some(true), false, None), Some("shared"));
+        // Power is restored only to standby; the source only when the TV was surely on.
+        let power_on = held("tv", "power", json!("on"), json!("standby"));
+        assert_eq!(skip_reason(&power_on, false, Some(true), false, None), Some("stays"));
+        let source = held(BUS, "source", json!("tv"), json!("board"));
+        assert_eq!(skip_reason(&source, false, None, false, None), Some("tv_off"));
+        assert_eq!(skip_reason(&source, false, Some(true), true, None), Some("tv_off"));
+        assert_eq!(skip_reason(&source, false, Some(true), false, Some(&json!("board"))), None);
     }
 }

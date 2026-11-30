@@ -122,7 +122,7 @@ impl App {
             let _ = self.events.send(e);
         }
         if dirty {
-            self.save_requested.notify_one();
+            self.request_save();
         }
         self.notify();
     }
@@ -200,10 +200,23 @@ impl App {
         self.cfg().save(&self.data_dir);
     }
 
+    /// Ask the saver task to write the catalog and the sessions soon.
+    pub fn request_save(&self) {
+        self.save_requested.notify_one();
+    }
+
+    /// Write the catalog and changed sessions. Blocking: run it with `spawn_blocking`.
+    /// The locks are held only to copy the data, never while the disk works.
     pub fn flush(&self) {
-        let mut model = self.model.lock().unwrap();
-        model.catalog_dirty = false;
-        model.save(&self.data_dir.join("devices.json"));
+        let devices = {
+            let mut model = self.model.lock().unwrap();
+            model.catalog_dirty = false;
+            model.to_json()
+        };
+        crate::store::write_text(&self.data_dir.join("devices.json"), &devices);
+        if let Some(sessions) = self.sessions.lock().unwrap().take_json() {
+            crate::store::write_text(&self.data_dir.join("sessions.json"), &sessions);
+        }
     }
 
     pub fn snapshot(&self) -> serde_json::Value {

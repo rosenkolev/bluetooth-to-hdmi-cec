@@ -79,6 +79,7 @@ Data topics live under the app's own base, `<app>/<node>/`, for example `bluetoo
 | `event` | no | 1 | out | Things that happened |
 | `cmd` | no | 1 | in | Commands, from anyone |
 | `reply/<from>` | no | 1 | out | Replies to the sender named `<from>` |
+| `problems` | yes | 1 | out | Titles of current setup problems (HA problem sensor) |
 | `key/<device>` | no | 0 | out | Remote key presses as `{"event_type":"<key>"}` for the Home Assistant event entities |
 | `ha/<device>/<field>` | no | 0 | in | Plain values from Home Assistant entities (for example `on`), turned into `apply` commands from `homeassistant` |
 
@@ -237,7 +238,7 @@ Other actions:
 
 - Top-level `ok` is `true` only if every result is `ok`.
 - `ok: true` on a result means the device acknowledged the message on the bus. `confirmed: true` means the gateway also read back the new value. Some TVs take 10 s to report `on`, so `ok: true` with `confirmed: false` is normal; `state` follows when the value arrives.
-- Fields that are safe to repeat (`power` on or standby, `source`, `audio_input`, `system_audio`, a volume level) are retried up to 2 times on `nack` or no confirmation. `toggle`, `up`, `down` and keys are never retried.
+- Fields that are safe to repeat (`power` on or standby, `source`, `audio_input`, `system_audio`, a volume level) are sent again up to 2 times when the bus does not acknowledge them. `power`, `source` and `system_audio` are also sent once more when the device has not reported the new value after 2 s. `toggle`, `up`, `down` and keys are never repeated.
 - Errors: `unknown_device`, `offline`, `unsupported`, `invalid`, `nack` (no acknowledgement on the bus), `no_response`, `feature_abort` (with the CEC reason), `busy`, `unknown_session`, `skipped` (after an earlier failure with `stop_on_error`).
 - The word `apply` is used instead of `command` because every message on `cmd` is already a command.
 
@@ -259,7 +260,7 @@ Rules:
 3. **Takeover.** If someone else changes a field the session set (the remote, HA, another consumer, an `apply` without the session name), that field is taken over: it is not restored, and the gateway sends a `taken_over` event. If someone else puts the device into standby, the whole device is taken over.
 4. **Check before restoring.** At the end, the gateway first reads the current value of each field again (Give Device Power Status, Request Active Source, Give System Audio Mode Status, Give Audio Status). It restores a field only if it still has the value the session set. This catches changes that sent nothing on CEC, such as a receiver switched to its tuner, and changes made while the gateway was restarting.
 5. **Restore in reverse order:** `volume`, `system_audio`, `audio_input`, `source`, then `power` standby for devices that were in standby before.
-6. **Never wake the TV.** `source` is not restored if the TV was in standby when the value was saved, or if the TV is put into standby by the same restore. Active Source and Set Stream Path wake many TVs.
+6. **Never wake the TV.** `source` is restored only if the TV was known to be on when the value was saved (not when it was in standby or did not answer), or if the TV is put into standby by the same restore. Active Source and Set Stream Path wake many TVs.
 7. **Sharing a field.** If two sessions touch the same field, the first saved value is used, and the field is restored only when the last of those sessions ends. The earlier `session.end` reply says `"skipped":"shared"` for that field.
 8. **Owner gone.** If the owner's `availability` goes `offline`, the session stays open. If the owner is not back within `orphan_timeout_secs` (default 600), the gateway ends the session with restore.
 9. **Gateway restart.** Open sessions and saved values are written to `/data` and survive a restart. Rule 4 makes a restore after a restart safe.
@@ -270,7 +271,7 @@ Rules:
 
 - MQTT has no sender identity, so `from` is not verified. Anyone who can publish to the broker can send commands, the same as for any MQTT device in Home Assistant. The broker's login and access lists are the real protection; the HA Mosquitto app requires a login.
 - Replies always go to `reply/<from>` under the gateway's own base, so a command cannot make the gateway publish anywhere else (for example into `homeassistant/` to create fake entities).
-- The HTTP API (section 12) has no login by default, like the speaker. `http.token` turns on a bearer token for every call except from HA ingress.
+- The HTTP API (section 12) has no login by default, like the speaker. `http.token` turns on a bearer token (`Authorization: Bearer`, or `?token=` for the event stream) for every call except `GET /api/info` (health check) and HA ingress. Ingress is recognised by the address of the ingress proxy (172.30.32.2), never by a header. Requests whose Host is not an IP address, `localhost`, `*.local` or listed in `http.allowed_hosts` are refused (DNS rebinding), and changes are accepted only from the same origin.
 - Mounting `/dev/input` (section 13) lets the container read every input device on the host, including a keyboard. The code only opens paired phones, but the permission is wider. Leave HID off (`hid.enabled: false`) when no phone keys are needed.
 - `cec.allow_raw` (off by default) allows sending raw CEC frames over HTTP for debugging.
 
@@ -339,7 +340,7 @@ The runtime is single-threaded, so nothing may block it, and nothing may wait in
 | `bluez.rs` | Device names, agent, pairing window |
 | `mqtt.rs` | MQTT client, protocol topics, HA discovery from the catalog |
 | `web.rs` | UI and JSON API |
-| `checks.rs`, `privilege.rs`, `net.rs` | Same role as in the speaker |
+| `privilege.rs`, `net.rs`, `store.rs` | Privilege drop, local IP, atomic JSON files. Setup problems are reported by the module that finds them (CEC, MQTT, phone keys). |
 
 Crates: the speaker's set (tokio, axum, rumqttc, zbus, serde, libc, log), plus `evdev` with its tokio feature. It handles grab, device uniq (MAC) and key names, so the keymap needs no name table of its own. Before writing the CEC ioctls by hand, check the `cec-linux` crate on crates.io; if it fits, it replaces most of `cec/sys.rs`. `python-cec-control/cec_control/cec_lib.cpp` is the working reference for the ioctl sequence either way.
 
@@ -357,7 +358,7 @@ No libcec. The most common user complaints about CEC on a Pi come from libcec bu
 
 - remembers the last valid address in `/data`;
 - on adapters with `CEC_CAP_PHYS_ADDR`, sets it again itself with `CEC_ADAP_S_PHYS_ADDR`;
-- on a Pi, `checks.rs` reports a lost address and suggests forcing hot-plug (`video=HDMI-A-1:D` on the kernel command line, or `hdmi_force_hotplug=1` on older firmware);
+- on a Pi, a setup problem reports a lost address and suggests forcing hot-plug (`video=HDMI-A-1:D` on the kernel command line, or `hdmi_force_hotplug=1` on older firmware);
 - claims its logical address again on every `CEC_EVENT_STATE_CHANGE`.
 
 ## 7. CEC behaviour
@@ -434,7 +435,7 @@ Only messages that really mean a power change change `power`. Broadcasts such as
 
 The TV forwards its remote's keys only to the device that is the Active Source, or to a device picked in the TV's CEC menu. So `remote` is `confirmed` only when keys have really arrived. In setup A the board is the Active Source while it plays, and keys arrive. In setups B and C they go to another device. Two fallbacks:
 
-1. **Monitor mode.** If the adapter reports `CEC_CAP_MONITOR_ALL`, `cec.monitor_all` opens it with `CEC_MODE_MONITOR_ALL` to also see keys sent to other devices. Needs `CAP_NET_ADMIN`; off by default. `checks.rs` reports whether the driver supports it.
+1. **Monitor mode.** If the adapter reports `CEC_CAP_MONITOR_ALL`, `cec.monitor_all` opens it with `CEC_MODE_MONITOR_ALL` to also see keys sent to other devices. Needs `CAP_NET_ADMIN`; off by default. A setup problem says when the driver does not support it.
 2. **Receiver remote.** A receiver's own remote normally does not touch the CEC bus at all. Only an HA automation on the receiver's own integration can catch those keys.
 
 ### 8.2 Power state for automations
@@ -448,7 +449,7 @@ The phone acts as a Bluetooth keyboard or remote through Android's HID device AP
 - New `event*` nodes are found with the `evdev` crate's hot-plug stream. Only devices whose uniq (Bluetooth MAC) belongs to a paired phone, or is listed in `hid.devices`, are opened. Mouse movement is ignored.
 - The device is grabbed so key presses do not also reach the host console.
 - Keys become `apply` targets with a `key` field on the device in `hid.target` (`tv` by default, or the current source). Volume and mute go to the device with `volume`. Default key map, overrides in `hid.keymap` using the `evdev` key names.
-- Host needs the BlueZ input plugin enabled (`UserspaceHID=true` for BLE HOGP). `checks.rs` reports when it is off.
+- Host needs the BlueZ input plugin enabled (`UserspaceHID=true` for BLE HOGP). Only input devices of paired phones (BlueZ `Icon` "phone" or device class phone) and devices listed in `hid.devices` are opened; the host's own keyboards and the "(AVRCP)" inputs of phones streaming to a speaker are left alone. `INPUT_GID` gives the app the host's input group for phones that connect after start.
 
 ### 8.4 No text over CEC
 
@@ -613,7 +614,7 @@ For the web UI and local tools. Commands use the same JSON as MQTT.
 | POST | `/api/cmd` | Any command (`apply`, sessions, `learn_input`, `rescan`); answers with the reply |
 | POST | `/api/devices/{id}/forget` | Forget a device (section 4) |
 | GET, PUT | `/api/config` | Config (passwords masked) |
-| POST | `/api/pair`, `/api/checks` | Pairing, diagnostics |
+| POST | `/api/pair` | Open the pairing window (or ask bluetooth-to-speaker to) |
 
 Same CSRF rule as the speaker, optional `http.token` (3.8). Port 8781.
 
@@ -636,7 +637,7 @@ Home Assistant renamed add-ons to "apps" in 2026.2. Ways for an app to make enti
 | Companion custom integration | Yes, if installed | The app could copy it into `/homeassistant/custom_components/`. Native entities without MQTT, but a second thing to maintain, and HA must restart. |
 | Emulate the pyCEC TCP server (port 9526) | No | The core `hdmi_cec` integration could use it, but it is YAML-only and basic. |
 
-MQTT discovery only for v1. When MQTT is missing, `checks.rs` shows a problem with the fix ("install the Mosquitto app and the MQTT integration").
+MQTT discovery only for v1. When MQTT is missing, a setup problem is shown with the fix ("install the Mosquitto app and the MQTT integration").
 
 ## 15. Two services or one app with plugins
 

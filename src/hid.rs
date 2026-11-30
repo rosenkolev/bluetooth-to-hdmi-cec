@@ -26,8 +26,12 @@ pub async fn run(app: Arc<App>) {
         } else {
             app.clear_problem("hid");
         }
-        for (path, mut device) in evdev::enumerate() {
-            if open.lock().unwrap().contains(&path) || !wanted(&app, &device) {
+        let candidates: Vec<(PathBuf, evdev::Device)> =
+            evdev::enumerate().filter(|(path, d)| !open.lock().unwrap().contains(path) && has_remote_keys(d)).collect();
+        // Ask BlueZ only when there is something new to decide.
+        let phones = if candidates.is_empty() { HashSet::new() } else { crate::bluez::paired_phones().await };
+        for (path, mut device) in candidates {
+            if !wanted(&app, &device, &phones) {
                 continue;
             }
             let name = device.name().unwrap_or("input device").to_string();
@@ -54,14 +58,20 @@ pub async fn run(app: Arc<App>) {
     }
 }
 
-/// Bluetooth devices with keys (the host's BlueZ only creates them for paired devices), and
-/// devices listed in `hid.devices`.
-fn wanted(app: &App, device: &evdev::Device) -> bool {
+fn has_remote_keys(device: &evdev::Device) -> bool {
+    device.supported_keys().is_some_and(|k| k.contains(KeyCode::KEY_UP) || k.contains(KeyCode::KEY_VOLUMEUP))
+}
+
+/// Devices listed in `hid.devices`, and Bluetooth input devices of paired phones (design
+/// 8.3). Not the host's own Bluetooth keyboards, and not the "(AVRCP)" input BlueZ creates
+/// for a phone that streams to a speaker: those keys belong to the host.
+fn wanted(app: &App, device: &evdev::Device, phones: &HashSet<String>) -> bool {
     let uniq = device.unique_name().unwrap_or_default().to_lowercase();
-    let listed = app.cfg().hid.devices.iter().any(|d| d.to_lowercase() == uniq);
-    let bluetooth = device.input_id().bus_type() == BusType::BUS_BLUETOOTH;
-    (listed || bluetooth)
-        && device.supported_keys().is_some_and(|k| k.contains(KeyCode::KEY_UP) || k.contains(KeyCode::KEY_VOLUMEUP))
+    if app.cfg().hid.devices.iter().any(|d| d.to_lowercase() == uniq) {
+        return true;
+    }
+    let avrcp = device.name().is_some_and(|n| n.ends_with("(AVRCP)"));
+    device.input_id().bus_type() == BusType::BUS_BLUETOOTH && !avrcp && phones.contains(&uniq)
 }
 
 async fn read(app: &Arc<App>, mut stream: evdev::EventStream) {
