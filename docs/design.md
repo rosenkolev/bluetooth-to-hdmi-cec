@@ -565,17 +565,17 @@ TV volume keys        [ ] Control my volume (needs "virtual audio system" on the
   "gateway": "bt2cec_ab12cd34",
   "rules": [
     {"when": "playing", "source": "any", "action": "session.start", "session": "speaker-main",
-     "targets": [{"device":"audio","power":"on","system_audio":"on"}],
-     "end_when": "idle", "end_delay_secs": 30},
+     "targets": [{"device":"audio","power":"on","system_audio":"on"}]},
+    {"when": "idle", "delay_secs": 30, "action": "session.end", "session": "speaker-main", "restore": true},
     {"when": "phone_disconnected", "action": "apply",
      "targets": [{"device":"audio","power":"standby"}]}
   ],
   "remote_keys": {"device": "tv", "keys": ["play","pause","next","previous"]},
-  "volume_keys": {"device": "board_audio"}
+  "volume_keys": "board_audio"
 }]
 ```
 
-Triggers: `phone_connected`, `playing` (with `source`: `bluetooth`, `network` or `any`), `idle` (after `end_delay_secs`), `phone_disconnected`.
+A rule is a trigger plus the same command fields as on `cmd` (`action`, `session`, `restore`, `targets`). Triggers: `phone_connected`, `playing` (with `source`: `bluetooth`, `network` or `any`), `idle`, `phone_disconnected`. `delay_secs` on `idle`: for `session.end` it is sent as the command's `delay_secs`, so the gateway waits and a new `session.start` cancels the restore; for `apply` the speaker waits and skips the command if playback started again.
 
 Because session names are chosen by the speaker, every "playing" simply sends `session.start` for `speaker-main` again. An open session is extended, a pending restore is cancelled, and the speaker stores no session ids.
 
