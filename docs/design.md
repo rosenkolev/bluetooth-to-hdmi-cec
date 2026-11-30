@@ -93,11 +93,11 @@ Data topics live under the app's own base, `<app>/<node>/`, for example `bluetoo
 
 ```json
 {"app":"bluetooth-to-hdmi-cec","role":"gateway","node":"bt2cec_ab12cd34",
- "base":"bluetooth-to-hdmi-cec/bt2cec_ab12cd34","name":"John","version":"0.1.0",
+ "base":"bluetooth-to-hdmi-cec/bt2cec_ab12cd34","name":"Raspberry Pi 4 HDMI 1","version":"0.1.0",
  "peer_api":1,"url":"http://192.168.1.20:8781"}
 ```
 
-`role` is `gateway` or `consumer`. `name` is the user's name for the board and can change; `node` never changes (section 4). `peer_api` changes only on breaking protocol changes; consumers ignore gateways with an unknown version and say so in their UI.
+`role` is `gateway` or `consumer`. `name` is the user's name for the gateway and can change. Its default is the board model from `/proc/device-tree/model` plus the HDMI port of the adapter (`cec0` is "HDMI 1"), for example "Raspberry Pi 4 HDMI 1" or "Radxa ROCK 5B HDMI 2"; without a device tree it is the host name plus the port; `node` never changes (section 4). `peer_api` changes only on breaking protocol changes; consumers ignore gateways with an unknown version and say so in their UI.
 
 ### 3.3 `devices` (catalog)
 
@@ -420,7 +420,7 @@ Only messages that really mean a power change change `power`. Broadcasts such as
 | `source: "board"` | Active Source with the board's address. Only when the TV is wanted on too; for audio only see 8.5. |
 | `source: "hdmi:x.x.x.x"` | Set Stream Path to that address |
 | `source: "tv"` | Set Stream Path to `0.0.0.0` (TV's own tuner or apps; with a receiver this is the TV audio over ARC) |
-| `audio_input` | User Control "Select Audio Input Function" (0x69) with the learned input number |
+| `audio_input` | User Control "Select Audio Input Function" (0x6A) with the learned input number |
 | `system_audio` | System Audio Mode Request (0x70) to the audio system, with the board's address for `on` |
 | `volume` level | Set Audio Volume Level (0x73) when `absolute`; else up/down steps, at most 4 per second, checked with Give Audio Status. A new level cancels the steps still running toward an old one. |
 | `volume` up, down, mute | User Control Volume Up / Down / Mute |
@@ -460,11 +460,11 @@ The right command depends on the setup. The speaker's UI shows the choices that 
 |---|---|---|
 | A, audio only | `{"device":"audio","power":"on","system_audio":"on"}` | System Audio Mode Request carries the board's address, so the receiver turns on and selects the board **without the TV turning on** |
 | A, with picture | `{"device":"tv","power":"on"}`, `{"device":"bus","source":"board"}`, `{"device":"audio","system_audio":"on"}` | TV first; System Audio after the TV is on, or Samsung TVs keep the sound on their own speakers (section 10) |
-| B, learned input | `{"device":"audio","power":"on","audio_input":"input:3"}` | Works on receivers that support 0x69 |
+| B, learned input | `{"device":"audio","power":"on","audio_input":"input:3"}` | Works on receivers that support 0x6A |
 | B, power only | `{"device":"audio","power":"on"}` | User picks the input once by hand; many receivers remember it |
 | C | `{"device":"audio","power":"on"}`, `{"device":"bus","source":"hdmi:2.0.0.0"}` | Source learned once |
 
-**Learn** (`learn_input`, or the button in the gateway UI): the user selects the input on the receiver by hand and presses **Learn**. The gateway sends Request Active Source. If a device answers, the answer becomes a named `source` option. If none answers (analog input), the UI offers to try 0x69 with input numbers 1 to 8 and keeps the one that works as an `audio_input` option. If none works, the receiver has `power` but that input cannot be selected over CEC; the consumer UI says so.
+**Learn** (`learn_input`, or the button in the gateway UI): the user selects the input on the receiver by hand and presses **Learn**. The gateway sends Request Active Source. If a device answers, the answer becomes a named `source` option. If none answers (analog input), the UI offers to try 0x6A with input numbers 1 to 8 and keeps the one that works as an `audio_input` option. If none works, the receiver has `power` but that input cannot be selected over CEC; the consumer UI says so.
 
 ### 8.6 Virtual audio system (TV volume keys to the speaker)
 
@@ -524,7 +524,7 @@ CEC support differs a lot between vendors, and this is the biggest source of use
 | TCL | unknown, match by OSD name until known | Sends volume keys only after the ARC handshake. | With the virtual audio system (8.6), answer the ARC handshake. |
 | Philips | `0x00903E` | Known in libcec for vendor-specific key handling. | Placeholder: collect reports before adding behaviour. |
 | Panasonic (VIERA Link) | `0x008045` | Known in libcec for vendor-specific commands. | Placeholder: collect reports before adding behaviour. |
-| Denon / Marantz | `0x0005CD` | 0x69 input selection support varies by model. | Learn (8.5) decides per receiver. |
+| Denon / Marantz | `0x0005CD` | 0x6A input selection support varies by model. | Learn (8.5) decides per receiver. |
 | Yamaha | `0x00A0DE` | Same. | Same. |
 | Onkyo / Pioneer | `0x0009B0` / `0x00E036` | Same. | Same. |
 
@@ -537,7 +537,7 @@ Quirk fields: `min_gap_ms`, `power_settle_ms`, `power_debounce` (reports needed 
 The speaker finds gateways through `peerlink/+` and reads their `devices` and `state`. Its web UI gets a **Linked devices** panel, built only from the capabilities it finds:
 
 ```text
-Linked devices (John: LG TV, Denon AVR)
+Linked devices (Raspberry Pi 4 HDMI 1: LG TV, Denon AVR)
 
 When playback starts  from [Bluetooth and network v]
                       [x] Denon AVR: power on, sound from this board (TV stays off)
@@ -549,7 +549,7 @@ When the phone        [ ] Denon AVR: standby
 disconnects
 Remote keys           [x] LG TV remote play/pause/next/previous control playback
                           (only when the TV sends keys to this board)
-TV volume keys        [ ] Control my volume (needs "virtual audio system" on John)
+TV volume keys        [ ] Control my volume (needs "virtual audio system" on the gateway)
 ```
 
 - "Put everything back" uses a session (3.7). The other choices use `apply` (3.6).
@@ -715,7 +715,7 @@ Vendors (on real devices, as available):
 Speaker:
 
 - Setup A audio-only: receiver on with the board's sound, TV stays off; idle 30 s: everything back.
-- Setup B with a learned 0x69 input, and with power only.
+- Setup B with a learned 0x6A input, and with power only.
 - Setup C: two boards.
 - TV remote pause pauses the speaker (setup A); in setup B the UI explains why keys do not arrive.
 - TV volume keys with the virtual audio system change the speaker volume.

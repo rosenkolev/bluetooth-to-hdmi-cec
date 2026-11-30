@@ -1,0 +1,468 @@
+//! MQTT: the peer protocol (design section 3) and Home Assistant discovery (section 9).
+
+use crate::app::{App, Level, Peer, Problem};
+use crate::catalog::BUS;
+use peerlink::{Action, Command, Info, RepeatFilter, Target};
+use rumqttc::{AsyncClient, Event, LastWill, MqttOptions, Packet, QoS, TlsConfiguration, Transport};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub async fn run(app: Arc<App>) {
+    let mut cfg = app.cfg();
+    if !cfg.mqtt.enabled {
+        match tokio::task::spawn_blocking(supervisor_mqtt).await.ok().flatten() {
+            Some((host, port, username, password)) => {
+                log::info!("mqtt: using the broker from the Home Assistant Supervisor");
+                (cfg.mqtt.host, cfg.mqtt.port, cfg.mqtt.username, cfg.mqtt.password) = (host, port, username, password);
+            }
+            None => {
+                app.set_problem(
+                    Problem::new(
+                        "mqtt",
+                        Level::Info,
+                        "No MQTT broker",
+                        "Home Assistant entities and the link with bluetooth-to-speaker need an MQTT broker.",
+                    )
+                    .fix(&[
+                        "# Home Assistant: install the Mosquitto app and the MQTT integration",
+                        "# else set MQTT_HOST",
+                    ]),
+                );
+                return;
+            }
+        }
+    }
+    let (node, base) = (app.node.clone(), app.base.clone());
+    let avail = format!("{base}/availability");
+    let mut opts = MqttOptions::new(node.clone(), cfg.mqtt.host.clone(), cfg.mqtt.port);
+    opts.set_keep_alive(Duration::from_secs(30));
+    // Clean session: commands sent while the gateway was offline never run late (design 3.1).
+    opts.set_clean_session(true);
+    if !cfg.mqtt.username.is_empty() {
+        opts.set_credentials(cfg.mqtt.username.clone(), cfg.mqtt.password.clone());
+    }
+    opts.set_last_will(LastWill::new(avail.clone(), "offline", QoS::AtLeastOnce, true));
+    if cfg.mqtt.tls {
+        match tls_config(&cfg.mqtt.ca_file) {
+            Ok(t) => {
+                opts.set_transport(Transport::tls_with_config(t));
+            }
+            Err(e) => {
+                app.set_problem(Problem::new("mqtt", Level::Error, "MQTT TLS setup failed", e));
+                return;
+            }
+        }
+    }
+    let (client, mut eventloop) = AsyncClient::new(opts, 128);
+    *app.mqtt.lock().unwrap() = Some(client.clone());
+    tokio::spawn(publisher(app.clone(), client.clone()));
+    tokio::spawn(event_publisher(app.clone(), client.clone()));
+
+    let mut repeats = RepeatFilter::new(Duration::from_secs(60));
+    loop {
+        match eventloop.poll().await {
+            Ok(Event::Incoming(Packet::ConnAck(_))) => {
+                log::info!("mqtt connected to {}:{}", cfg.mqtt.host, cfg.mqtt.port);
+                app.clear_problem("mqtt");
+                // Own task: publishing waits for room in the queue that only this loop empties.
+                let (app, client) = (app.clone(), client.clone());
+                tokio::spawn(async move { announce(&app, &client).await });
+            }
+            Ok(Event::Incoming(Packet::Publish(p))) => {
+                on_publish(&app, &client, &mut repeats, &p.topic, &p.payload, p.retain);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                app.set_problem(Problem::new(
+                    "mqtt",
+                    Level::Warning,
+                    "Cannot reach the MQTT broker",
+                    format!("{}:{}: {e}. Home Assistant and the peer link do not work.", cfg.mqtt.host, cfg.mqtt.port),
+                ));
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }
+    }
+}
+
+fn tls_config(ca_file: &str) -> Result<TlsConfiguration, String> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::CertificateDer;
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(ca_file).map_err(|e| format!("{ca_file}: {e}"))? {
+        roots.add(cert.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    }
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(TlsConfiguration::Rustls(Arc::new(config)))
+}
+
+async fn announce(app: &App, client: &AsyncClient) {
+    let base = &app.base;
+    let _ = client.subscribe(format!("{base}/cmd"), QoS::AtLeastOnce).await;
+    let _ = client.subscribe(format!("{base}/ha/#"), QoS::AtMostOnce).await;
+    let _ = client.subscribe(format!("{}/+", peerlink::DISCOVERY_ROOT), QoS::AtLeastOnce).await;
+    let info = serde_json::to_string(&app.info()).unwrap_or_default();
+    let _ = client.publish(peerlink::discovery_topic(&app.node), QoS::AtLeastOnce, true, info).await;
+    let _ = client.publish(format!("{base}/availability"), QoS::AtLeastOnce, true, "online").await;
+    publish_catalog(app, client, true).await;
+}
+
+fn on_publish(
+    app: &Arc<App>,
+    client: &AsyncClient,
+    repeats: &mut RepeatFilter,
+    topic: &str,
+    payload: &[u8],
+    retain: bool,
+) {
+    let base = &app.base;
+    if topic == format!("{base}/cmd") {
+        if retain {
+            log::warn!("ignored a retained command (it would run again on every restart)");
+            return;
+        }
+        let cmd: Command = match serde_json::from_slice(payload) {
+            Ok(c) => c,
+            Err(e) => return log::warn!("bad command: {e}"),
+        };
+        if !peerlink::valid_node(&cmd.from) || !repeats.first(&cmd.from, &cmd.id, Instant::now()) {
+            return;
+        }
+        let (app, client) = (app.clone(), client.clone());
+        tokio::spawn(async move {
+            let (from, wants_reply) = (cmd.from.clone(), cmd.reply);
+            let reply = crate::command::execute(&app, cmd).await;
+            if wants_reply {
+                let topic = peerlink::reply_topic(&app.base, &from);
+                let _ = client
+                    .publish(topic, QoS::AtLeastOnce, false, serde_json::to_string(&reply).unwrap_or_default())
+                    .await;
+            }
+        });
+    } else if let Some(rest) = topic.strip_prefix(&format!("{base}/ha/")) {
+        if !retain {
+            ha_command(app, rest, &String::from_utf8_lossy(payload));
+        }
+    } else if let Some(node) = topic.strip_prefix(&format!("{}/", peerlink::DISCOVERY_ROOT)) {
+        on_peer_info(app, client, node, payload);
+    } else if let Some(node) = peer_by_availability(app, topic) {
+        let online = payload == b"online";
+        if let Some(p) = app.peers.lock().unwrap().get_mut(&node) {
+            p.online = online;
+        }
+        app.notify();
+    }
+}
+
+fn on_peer_info(app: &App, client: &AsyncClient, node: &str, payload: &[u8]) {
+    if node == app.node {
+        return;
+    }
+    if payload.is_empty() {
+        app.peers.lock().unwrap().remove(node);
+        return app.notify();
+    }
+    let Ok(info) = serde_json::from_slice::<Info>(payload) else { return };
+    if info.peer_api != peerlink::PEER_API || info.node != node {
+        return log::info!("peer {node}: protocol {} not supported", info.peer_api);
+    }
+    let topic = format!("{}/availability", info.base);
+    app.peers.lock().unwrap().insert(node.into(), Peer { info, online: false });
+    let client = client.clone();
+    tokio::spawn(async move {
+        let _ = client.subscribe(topic, QoS::AtLeastOnce).await;
+    });
+    app.notify();
+}
+
+fn peer_by_availability(app: &App, topic: &str) -> Option<String> {
+    let base = topic.strip_suffix("/availability")?;
+    app.peers.lock().unwrap().values().find(|p| p.info.base == base).map(|p| p.info.node.clone())
+}
+
+/// Home Assistant entities publish plain values to `<base>/ha/<device>/<field>`.
+fn ha_command(app: &Arc<App>, path: &str, payload: &str) {
+    let Some((device, field)) = path.split_once('/') else { return };
+    let payload = payload.trim().to_string();
+    let mut cmd = Command::new(format!("ha-{}", crate::app::now_millis()), "homeassistant", Action::Apply);
+    let mut t = Target { device: device.into(), ..Default::default() };
+    match field {
+        "rescan" => cmd.action = Action::Rescan,
+        "power" => t.power = Some(payload),
+        "source" => t.source = Some(payload),
+        "audio_input" => t.audio_input = Some(payload),
+        "system_audio" => t.system_audio = Some(payload),
+        "volume" => {
+            t.volume = Some(match payload.parse::<f64>() {
+                Ok(v) => peerlink::Volume::Level(v.clamp(0.0, 100.0).round() as u8),
+                Err(_) => peerlink::Volume::Step(payload),
+            })
+        }
+        "key" => t.key = Some(peerlink::Key::Name(payload)),
+        _ => return,
+    }
+    if cmd.action == Action::Apply {
+        cmd.targets.push(t);
+    }
+    let (app, path) = (app.clone(), path.to_string());
+    tokio::spawn(async move {
+        let reply = crate::command::execute(&app, cmd).await;
+        if !reply.ok {
+            log::info!("Home Assistant command {path}: {}", serde_json::to_string(&reply.results).unwrap_or_default());
+        }
+    });
+}
+
+/// State on every change (debounced); the catalog and HA discovery when they change.
+async fn publisher(app: Arc<App>, client: AsyncClient) {
+    let mut rx = app.changed.subscribe();
+    let mut last_state = String::new();
+    loop {
+        if rx.changed().await.is_err() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        publish_catalog(&app, &client, false).await;
+        let state = serde_json::to_string(&app.model.lock().unwrap().state(app.bus.is_up())).unwrap_or_default();
+        if state != last_state {
+            let _ = client.publish(format!("{}/state", app.base), QoS::AtLeastOnce, true, state.clone()).await;
+            last_state = state;
+        }
+    }
+}
+
+async fn event_publisher(app: Arc<App>, client: AsyncClient) {
+    let mut events = app.events.subscribe();
+    loop {
+        let e = match events.recv().await {
+            Ok(e) => e,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                log::warn!("mqtt missed {n} events");
+                continue;
+            }
+            Err(_) => return,
+        };
+        let text = serde_json::to_string(&e).unwrap_or_default();
+        let _ = client.publish(format!("{}/event", app.base), QoS::AtLeastOnce, false, text).await;
+        if let (Some(device), Some(key)) = (&e.device, &e.key) {
+            let payload = json!({ "event_type": key }).to_string();
+            let _ = client.publish(format!("{}/key/{device}", app.base), QoS::AtMostOnce, false, payload).await;
+        }
+    }
+}
+
+static LAST_CATALOG: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// `devices` topic and HA discovery, only when the catalog changed (or `force`).
+async fn publish_catalog(app: &App, client: &AsyncClient, force: bool) {
+    let catalog = app.model.lock().unwrap().catalog();
+    let text = serde_json::to_string(&catalog).unwrap_or_default();
+    {
+        let mut last = LAST_CATALOG.lock().unwrap();
+        if !force && *last == text {
+            return;
+        }
+        *last = text.clone();
+    }
+    let _ = client.publish(format!("{}/devices", app.base), QoS::AtLeastOnce, true, text).await;
+    let cfg = app.cfg();
+    for (topic, payload) in discovery(app, &catalog, &cfg.mqtt.discovery_prefix, &cfg.ha.key_buttons) {
+        let _ = client.publish(topic, QoS::AtLeastOnce, true, payload.to_string()).await;
+    }
+}
+
+/// Remove a forgotten device's entities from Home Assistant.
+pub async fn forget(app: &App, device: &peerlink::Device) {
+    let Some(client) = app.mqtt.lock().unwrap().clone() else { return };
+    let cfg = app.cfg();
+    let catalog = peerlink::Devices { devices: vec![device.clone()] };
+    for (topic, _) in discovery(app, &catalog, &cfg.mqtt.discovery_prefix, &cfg.ha.key_buttons) {
+        let _ = client.publish(topic, QoS::AtLeastOnce, true, "").await;
+    }
+}
+
+/// HA discovery messages. `unique_id` is `<node>_<device>_<capability>`: it never changes,
+/// so entity ids and automations survive restarts and unplugged devices (design section 4).
+fn discovery(app: &App, catalog: &peerlink::Devices, prefix: &str, key_buttons: &[String]) -> Vec<(String, Value)> {
+    let (node, base) = (&app.node, &app.base);
+    let cfg = app.cfg();
+    let state = format!("{base}/state");
+    let gateway = json!({
+        "identifiers": [node],
+        "name": cfg.name,
+        "manufacturer": "bluetooth-to-hdmi-cec",
+        "model": "HDMI-CEC gateway",
+        "sw_version": crate::VERSION,
+        "configuration_url": app.info().url,
+    });
+    let mut out = Vec::new();
+    for d in &catalog.devices {
+        let dev_ref = format!("devices['{}']", d.id);
+        let device = if d.id == BUS {
+            gateway.clone()
+        } else {
+            json!({
+                "identifiers": [format!("{node}_{}", d.id)],
+                "name": d.name,
+                "manufacturer": d.vendor.clone().unwrap_or_else(|| "HDMI-CEC".into()),
+                "model": d.kind,
+                "via_device": node,
+            })
+        };
+        let availability = if d.id == BUS {
+            json!([{ "topic": format!("{base}/availability") }])
+        } else {
+            json!([
+                { "topic": format!("{base}/availability") },
+                { "topic": state, "value_template": format!("{{{{ 'online' if value_json.{dev_ref}.online else 'offline' }}}}") },
+            ])
+        };
+        let mut entity = |component: &str, cap: &str, name: &str, extra: Value| {
+            let id = format!("{node}_{}_{cap}", d.id);
+            let mut e = json!({
+                "unique_id": id,
+                "object_id": format!("{}_{}", d.name, cap).to_lowercase(),
+                "name": name,
+                "device": device,
+                "availability": availability,
+                "availability_mode": "all",
+            });
+            for (k, v) in extra.as_object().into_iter().flatten() {
+                e[k] = v.clone();
+            }
+            out.push((format!("{prefix}/{component}/{node}/{}_{cap}/config", d.id), e));
+        };
+        let cmd = |field: &str| format!("{base}/ha/{}/{field}", d.id);
+        let c = &d.capabilities;
+        if c.power.is_some() {
+            entity(
+                "switch",
+                "power",
+                "Power",
+                json!({
+                    "command_topic": cmd("power"), "payload_on": "on", "payload_off": "standby",
+                    "state_topic": state, "value_template": format!("{{{{ value_json.{dev_ref}.power | default('standby') }}}}"),
+                    "state_on": "on", "state_off": "standby", "icon": "mdi:power",
+                }),
+            );
+        }
+        for (cap, opts, template) in [
+            ("source", c.source.as_ref(), "value_json.bus.source"),
+            ("audio_input", c.audio_input.as_ref(), &format!("value_json.{dev_ref}.audio_input") as &str),
+        ] {
+            let Some(opts) = opts else { continue };
+            let names: Vec<&str> = opts.options.iter().map(|o| o.name.as_str()).collect();
+            let to_id: serde_json::Map<String, Value> =
+                opts.options.iter().map(|o| (o.name.clone(), json!(o.id))).collect();
+            let to_name: serde_json::Map<String, Value> =
+                opts.options.iter().map(|o| (o.id.clone(), json!(o.name))).collect();
+            entity(
+                "select",
+                cap,
+                if cap == "source" { "Source" } else { "Audio input" },
+                json!({
+                    "command_topic": cmd(cap),
+                    "command_template": format!("{{{{ {}[value] }}}}", Value::Object(to_id)),
+                    "state_topic": state,
+                    "value_template": format!("{{{{ {}.get({template}, '') }}}}", Value::Object(to_name)),
+                    "options": names,
+                    "icon": "mdi:video-input-hdmi",
+                }),
+            );
+        }
+        if c.system_audio.is_some() {
+            entity(
+                "switch",
+                "system_audio",
+                "System audio",
+                json!({
+                    "command_topic": cmd("system_audio"), "payload_on": "on", "payload_off": "off",
+                    "state_topic": state, "value_template": format!("{{{{ value_json.{dev_ref}.system_audio | default('off') }}}}"),
+                    "state_on": "on", "state_off": "off", "icon": "mdi:speaker",
+                }),
+            );
+        }
+        if let Some(v) = &c.volume {
+            if v.absolute {
+                entity(
+                    "number",
+                    "volume",
+                    "Volume",
+                    json!({
+                        "command_topic": cmd("volume"), "min": 0, "max": 100,
+                        "state_topic": state, "value_template": format!("{{{{ value_json.{dev_ref}.volume | default(0) }}}}"),
+                        "icon": "mdi:volume-high",
+                    }),
+                );
+            }
+            for (step, label, icon) in [
+                ("up", "Volume up", "mdi:volume-plus"),
+                ("down", "Volume down", "mdi:volume-minus"),
+                ("mute", "Mute", "mdi:volume-mute"),
+            ] {
+                entity(
+                    "button",
+                    &format!("volume_{step}"),
+                    label,
+                    json!({ "command_topic": cmd("volume"), "payload_press": step, "icon": icon }),
+                );
+            }
+        }
+        if let Some(keys) = &c.key {
+            for k in key_buttons.iter().filter(|k| keys.keys.contains(k)) {
+                entity(
+                    "button",
+                    &format!("key_{k}"),
+                    &format!("Key {k}"),
+                    json!({ "command_topic": cmd("key"), "payload_press": k, "icon": "mdi:remote" }),
+                );
+            }
+        }
+        if c.remote.is_some() {
+            let types: Vec<&str> = crate::cec::msg::KEYS.iter().map(|(n, _)| *n).collect();
+            entity(
+                "event",
+                "remote_key",
+                "Remote key",
+                json!({
+                    "state_topic": format!("{base}/key/{}", d.id), "event_types": types, "icon": "mdi:remote",
+                }),
+            );
+        }
+        if d.id == BUS {
+            entity(
+                "button",
+                "rescan",
+                "Rescan devices",
+                json!({ "command_topic": cmd("rescan"), "entity_category": "diagnostic", "icon": "mdi:refresh" }),
+            );
+        }
+    }
+    out
+}
+
+/// MQTT broker from the Home Assistant Supervisor, when running as a Home Assistant app.
+fn supervisor_mqtt() -> Option<(String, u16, String, String)> {
+    let token = std::env::var("SUPERVISOR_TOKEN").ok()?;
+    let body = ureq::get("http://supervisor/services/mqtt")
+        .set("Authorization", &format!("Bearer {token}"))
+        .timeout(Duration::from_secs(5))
+        .call()
+        .ok()?
+        .into_string()
+        .ok()?;
+    let v: Value = serde_json::from_str(&body).ok()?;
+    let d = v.get("data")?;
+    let text = |k: &str| d.get(k).and_then(|s| s.as_str()).unwrap_or_default().to_string();
+    Some((
+        text("host"),
+        d.get("port").and_then(|p| p.as_u64()).unwrap_or(1883) as u16,
+        text("username"),
+        text("password"),
+    ))
+}

@@ -1,0 +1,169 @@
+//! Phone keys: a phone acting as a Bluetooth keyboard or remote appears as an input device
+//! through the host's BlueZ; its keys become CEC remote keys (design 8.3).
+
+use crate::app::{App, Level, Problem};
+use evdev::{BusType, EventSummary, KeyCode};
+use peerlink::{Action, Command, Key, Target, Volume};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub async fn run(app: Arc<App>) {
+    if !app.cfg().hid.enabled {
+        return;
+    }
+    let open: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
+    loop {
+        if std::fs::read_dir("/dev/input").is_err() {
+            app.set_problem(
+                Problem::new("hid", Level::Info, "Phone keys are off", "/dev/input is not available in the container.")
+                    .fix(&[
+                        "# Docker: mount /dev/input and add device_cgroup_rules: [\"c 13:* rmw\"]",
+                        "# or set hid.enabled to false",
+                    ]),
+            );
+        } else {
+            app.clear_problem("hid");
+        }
+        for (path, mut device) in evdev::enumerate() {
+            if open.lock().unwrap().contains(&path) || !wanted(&app, &device) {
+                continue;
+            }
+            let name = device.name().unwrap_or("input device").to_string();
+            if let Err(e) = device.grab() {
+                log::warn!("{name}: cannot take the keys for this app only: {e}");
+            }
+            let stream = match device.into_event_stream() {
+                Ok(s) => s,
+                Err(e) => {
+                    log::warn!("{name}: {e}");
+                    continue;
+                }
+            };
+            log::info!("phone keys from \"{name}\" ({})", path.display());
+            open.lock().unwrap().insert(path.clone());
+            let (app, open) = (app.clone(), open.clone());
+            tokio::spawn(async move {
+                read(&app, stream).await;
+                log::info!("\"{name}\" disconnected");
+                open.lock().unwrap().remove(&path);
+            });
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+/// Bluetooth devices with keys (the host's BlueZ only creates them for paired devices), and
+/// devices listed in `hid.devices`.
+fn wanted(app: &App, device: &evdev::Device) -> bool {
+    let uniq = device.unique_name().unwrap_or_default().to_lowercase();
+    let listed = app.cfg().hid.devices.iter().any(|d| d.to_lowercase() == uniq);
+    let bluetooth = device.input_id().bus_type() == BusType::BUS_BLUETOOTH;
+    (listed || bluetooth)
+        && device.supported_keys().is_some_and(|k| k.contains(KeyCode::KEY_UP) || k.contains(KeyCode::KEY_VOLUMEUP))
+}
+
+async fn read(app: &Arc<App>, mut stream: evdev::EventStream) {
+    while let Ok(ev) = stream.next_event().await {
+        // Presses only: the TV repeats a held key itself.
+        if let EventSummary::Key(_, code, 1) = ev.destructure() {
+            if let Some(target) = target_for(app, code) {
+                let mut cmd = Command::new(format!("hid-{}", crate::app::now_millis()), "phone", Action::Apply);
+                cmd.targets.push(target);
+                let reply = crate::command::execute(app, cmd).await;
+                if !reply.ok {
+                    log::debug!("phone key {code:?}: {:?}", reply.results.first().and_then(|r| r.message.clone()));
+                }
+            }
+        }
+    }
+}
+
+fn target_for(app: &App, code: KeyCode) -> Option<Target> {
+    let cfg = app.cfg();
+    let evdev_name = format!("{code:?}");
+    let key = cfg.hid.keymap.get(&evdev_name).map(String::as_str).or_else(|| default_key(code))?;
+    let model = app.model.lock().unwrap();
+    let volume_device = if model.devices.contains_key("audio") { "audio" } else { "tv" };
+    let target_device = match cfg.hid.target.as_str() {
+        "source" => model
+            .source
+            .and_then(|p| model.devices.values().find(|d| d.phys == Some(p) && d.live.la.is_some()))
+            .map(|d| d.id.clone())
+            .unwrap_or_else(|| "tv".into()),
+        other => other.to_string(),
+    };
+    let mut t = Target::default();
+    match key {
+        "volume_up" | "volume_down" | "mute" => {
+            t.device = volume_device.into();
+            t.volume = Some(Volume::Step(key.trim_start_matches("volume_").into()));
+        }
+        "power" => {
+            t.device = target_device;
+            t.power = Some("toggle".into());
+        }
+        k => {
+            t.device = target_device;
+            t.key = Some(Key::Name(k.into()));
+        }
+    }
+    Some(t)
+}
+
+/// Keys a phone remote or keyboard sends, as CEC key names. Letters have no CEC key (design 8.4).
+fn default_key(code: KeyCode) -> Option<&'static str> {
+    Some(match code {
+        KeyCode::KEY_UP => "up",
+        KeyCode::KEY_DOWN => "down",
+        KeyCode::KEY_LEFT => "left",
+        KeyCode::KEY_RIGHT => "right",
+        KeyCode::KEY_ENTER | KeyCode::KEY_SELECT | KeyCode::KEY_OK | KeyCode::KEY_KPENTER => "ok",
+        KeyCode::KEY_BACK | KeyCode::KEY_ESC | KeyCode::KEY_BACKSPACE => "back",
+        KeyCode::KEY_HOMEPAGE | KeyCode::KEY_HOME => "home",
+        KeyCode::KEY_MENU | KeyCode::KEY_COMPOSE => "menu",
+        KeyCode::KEY_INFO => "info",
+        KeyCode::KEY_PLAY | KeyCode::KEY_PLAYPAUSE | KeyCode::KEY_PLAYCD => "play",
+        KeyCode::KEY_PAUSE | KeyCode::KEY_PAUSECD => "pause",
+        KeyCode::KEY_STOP | KeyCode::KEY_STOPCD => "stop",
+        KeyCode::KEY_NEXTSONG => "next",
+        KeyCode::KEY_PREVIOUSSONG => "previous",
+        KeyCode::KEY_FASTFORWARD => "fast_forward",
+        KeyCode::KEY_REWIND => "rewind",
+        KeyCode::KEY_CHANNELUP | KeyCode::KEY_PAGEUP => "channel_up",
+        KeyCode::KEY_CHANNELDOWN | KeyCode::KEY_PAGEDOWN => "channel_down",
+        KeyCode::KEY_VOLUMEUP => "volume_up",
+        KeyCode::KEY_VOLUMEDOWN => "volume_down",
+        KeyCode::KEY_MUTE => "mute",
+        KeyCode::KEY_POWER => "power",
+        KeyCode::KEY_RED => "red",
+        KeyCode::KEY_GREEN => "green",
+        KeyCode::KEY_YELLOW => "yellow",
+        KeyCode::KEY_BLUE => "blue",
+        KeyCode::KEY_0 | KeyCode::KEY_KP0 => "0",
+        KeyCode::KEY_1 | KeyCode::KEY_KP1 => "1",
+        KeyCode::KEY_2 | KeyCode::KEY_KP2 => "2",
+        KeyCode::KEY_3 | KeyCode::KEY_KP3 => "3",
+        KeyCode::KEY_4 | KeyCode::KEY_KP4 => "4",
+        KeyCode::KEY_5 | KeyCode::KEY_KP5 => "5",
+        KeyCode::KEY_6 | KeyCode::KEY_KP6 => "6",
+        KeyCode::KEY_7 | KeyCode::KEY_KP7 => "7",
+        KeyCode::KEY_8 | KeyCode::KEY_KP8 => "8",
+        KeyCode::KEY_9 | KeyCode::KEY_KP9 => "9",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_keys_are_cec_keys() {
+        for code in [KeyCode::KEY_UP, KeyCode::KEY_ENTER, KeyCode::KEY_BACK, KeyCode::KEY_RED, KeyCode::KEY_9] {
+            assert!(crate::cec::msg::key_code(default_key(code).unwrap()).is_some());
+        }
+        assert_eq!(default_key(KeyCode::KEY_A), None);
+    }
+}

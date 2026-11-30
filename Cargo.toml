@@ -1,0 +1,38 @@
+[workspace]
+members = [".", "crates/peerlink"]
+
+[package]
+name = "bluetooth-to-hdmi-cec"
+version = "0.1.0"
+edition = "2021"
+description = "Bluetooth <-> HDMI-CEC <-> MQTT gateway: control TVs and receivers from phones, Home Assistant and bluetooth-to-speaker"
+license = "MIT"
+authors = ["Rosen Kolev"]
+repository = "https://github.com/rosenkolev/bluetooth-to-hdmi-cec"
+readme = "README.md"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+peerlink = { path = "crates/peerlink" }
+evdev = { version = "0.13", features = ["tokio"] }
+zbus = { version = "6", default-features = false, features = ["tokio", "service"] }
+tokio = { version = "1", features = ["rt", "macros", "net", "sync", "time", "signal", "io-util", "fs"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+# TLS to the broker with the small `ring` crypto provider (the default one needs cmake to build).
+rumqttc = { version = "0.25", default-features = false, features = ["use-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ureq = { version = "2", default-features = false }
+libc = "0.2"
+log = "0.4"
+env_logger = { version = "0.11", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

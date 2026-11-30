@@ -1,0 +1,244 @@
+//! Shared state of the gateway.
+
+use crate::catalog::Model;
+use crate::config::Config;
+use peerlink::Event;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::{broadcast, watch, Notify};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    Error,
+    Warning,
+    Info,
+}
+
+/// A setup problem: the cause and the fix, shown in the web UI, the log and Home Assistant.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Problem {
+    pub id: String,
+    pub level: Level,
+    pub title: String,
+    pub detail: String,
+    pub fix: Vec<String>,
+}
+
+impl Problem {
+    pub fn new(id: &str, level: Level, title: impl Into<String>, detail: impl Into<String>) -> Problem {
+        Problem { id: id.into(), level, title: title.into(), detail: detail.into(), fix: Vec::new() }
+    }
+
+    pub fn fix(mut self, lines: &[&str]) -> Problem {
+        self.fix = lines.iter().map(|s| s.to_string()).collect();
+        self
+    }
+}
+
+/// Another service on the peer channel.
+#[derive(Clone, Debug, Serialize)]
+pub struct Peer {
+    pub info: peerlink::Info,
+    pub online: bool,
+}
+
+pub struct App {
+    pub data_dir: PathBuf,
+    pub node: String,
+    pub base: String,
+    pub cfg: RwLock<Config>,
+    pub model: Mutex<Model>,
+    pub bus: crate::cec::bus::Bus,
+    pub sessions: Mutex<crate::session::Sessions>,
+    pub peers: Mutex<BTreeMap<String, Peer>>,
+    pub problems: Mutex<Vec<Problem>>,
+    /// Bus events, to MQTT, sessions, the web UI and consumers inside the gateway.
+    pub events: broadcast::Sender<Event>,
+    /// State changed: MQTT and the web UI publish again.
+    pub changed: watch::Sender<u64>,
+    /// Commands for one device run one at a time.
+    device_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub pairing_until: AtomicU64,
+    pub pair_request: Notify,
+    save_requested: Notify,
+    /// Publishes to MQTT from outside the MQTT task (pairing through the speaker).
+    pub mqtt: Mutex<Option<rumqttc::AsyncClient>>,
+}
+
+impl App {
+    pub fn new(data_dir: PathBuf, cfg: Config) -> Arc<App> {
+        let uid = std::env::var("GATEWAY_ID").ok().filter(|s| s.len() >= 8).unwrap_or_else(|| load_uid(&data_dir));
+        let node: String = format!("bt2cec_{}", &uid[..8])
+            .to_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        let mut model = Model::load(&data_dir.join("devices.json"));
+        if cfg.cec.audio_system {
+            model.devices.insert(crate::catalog::BOARD_AUDIO.into(), crate::catalog::board_audio());
+        }
+        let sessions = crate::session::Sessions::load(&data_dir.join("sessions.json"));
+        Arc::new(App {
+            base: format!("bluetooth-to-hdmi-cec/{node}"),
+            node,
+            cfg: RwLock::new(cfg),
+            model: Mutex::new(model),
+            bus: crate::cec::bus::Bus::default(),
+            sessions: Mutex::new(sessions),
+            peers: Mutex::new(BTreeMap::new()),
+            problems: Mutex::new(Vec::new()),
+            events: broadcast::channel(256).0,
+            changed: watch::channel(0).0,
+            device_locks: Mutex::new(HashMap::new()),
+            pairing_until: AtomicU64::new(0),
+            pair_request: Notify::new(),
+            save_requested: Notify::new(),
+            mqtt: Mutex::new(None),
+            data_dir,
+        })
+    }
+
+    pub fn cfg(&self) -> Config {
+        self.cfg.read().unwrap().clone()
+    }
+
+    pub fn notify(&self) {
+        self.changed.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    /// Send events to everyone listening and save the catalog if it changed.
+    pub fn emit(&self, events: Vec<Event>) {
+        let dirty = self.model.lock().unwrap().catalog_dirty;
+        if events.is_empty() && !dirty {
+            return;
+        }
+        for e in events {
+            log::debug!("event {}", serde_json::to_string(&e).unwrap_or_default());
+            let _ = self.events.send(e);
+        }
+        if dirty {
+            self.save_requested.notify_one();
+        }
+        self.notify();
+    }
+
+    pub fn device_lock(&self, device: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.device_locks.lock().unwrap().entry(device.to_string()).or_default().clone()
+    }
+
+    /// Add or update a setup problem. Logged once, when it appears or changes.
+    pub fn set_problem(&self, p: Problem) {
+        {
+            let mut list = self.problems.lock().unwrap();
+            if list.contains(&p) {
+                return;
+            }
+            list.retain(|o| o.id != p.id);
+            list.push(p.clone());
+            list.sort_by_key(|p| p.level);
+        }
+        let fix = if p.fix.is_empty() { String::new() } else { format!(" Fix: {}", p.fix.join(" ; ")) };
+        log::warn!("{}: {}{fix}", p.title, p.detail);
+        self.notify();
+    }
+
+    pub fn clear_problem(&self, id: &str) {
+        let removed = {
+            let mut list = self.problems.lock().unwrap();
+            let before = list.len();
+            list.retain(|p| p.id != id);
+            before != list.len()
+        };
+        if removed {
+            log::info!("solved: {id}");
+            self.notify();
+        }
+    }
+
+    pub fn problems(&self) -> Vec<Problem> {
+        self.problems.lock().unwrap().clone()
+    }
+
+    pub fn pairing_open(&self) -> bool {
+        self.pairing_until.load(Ordering::Relaxed) > now()
+    }
+
+    pub fn info(&self) -> peerlink::Info {
+        let cfg = self.cfg();
+        let ip = crate::net::local_ip().map(|i| i.to_string()).unwrap_or_default();
+        peerlink::Info {
+            app: "bluetooth-to-hdmi-cec".into(),
+            role: peerlink::Role::Gateway,
+            node: self.node.clone(),
+            base: self.base.clone(),
+            name: cfg.name,
+            version: crate::VERSION.into(),
+            peer_api: peerlink::PEER_API,
+            url: format!("http://{ip}:{}", cfg.http.port),
+        }
+    }
+
+    /// Writes the catalog and the settings at most every 2 seconds (SD cards wear out).
+    pub async fn run_saver(self: Arc<Self>) {
+        loop {
+            self.save_requested.notified().await;
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let app = self.clone();
+            let _ = tokio::task::spawn_blocking(move || app.flush()).await;
+        }
+    }
+
+    pub fn save_config(&self) {
+        self.cfg().save(&self.data_dir);
+    }
+
+    pub fn flush(&self) {
+        let mut model = self.model.lock().unwrap();
+        model.catalog_dirty = false;
+        model.save(&self.data_dir.join("devices.json"));
+    }
+
+    pub fn snapshot(&self) -> serde_json::Value {
+        let model = self.model.lock().unwrap();
+        serde_json::json!({
+            "info": self.info(),
+            "devices": model.catalog().devices,
+            "state": model.state(self.bus.is_up()),
+            "sessions": self.sessions.lock().unwrap().list(),
+            "peers": self.peers.lock().unwrap().values().cloned().collect::<Vec<_>>(),
+            "problems": self.problems(),
+            "pairing_secs_left": self.pairing_until.load(Ordering::Relaxed).saturating_sub(now()),
+        })
+    }
+}
+
+/// Read or create a random UUID in the data directory.
+fn load_uid(data_dir: &std::path::Path) -> String {
+    let path = data_dir.join("uid");
+    if let Ok(s) = std::fs::read_to_string(&path) {
+        let s = s.trim().to_string();
+        if s.len() == 36 {
+            return s;
+        }
+    }
+    let uid = std::fs::read_to_string("/proc/sys/kernel/random/uuid")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| format!("00000000-0000-4000-8000-{:012x}", now()));
+    if let Err(e) = std::fs::write(&path, &uid) {
+        log::warn!("cannot save {}: {e}; ids change on every start (set GATEWAY_ID)", path.display());
+    }
+    uid
+}
+
+pub fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+pub fn now_millis() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+}

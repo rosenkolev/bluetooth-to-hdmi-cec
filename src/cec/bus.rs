@@ -1,0 +1,584 @@
+//! The CEC bus: sending with acknowledgement, requests with replies, the reader task, the
+//! board's own answers as a playback device (and virtual audio system), polling and probing.
+//!
+//! The reader never waits on anyone: it completes waiters and hands work to new tasks, so a
+//! request (which needs the reader for its reply) can never wait on itself.
+
+use crate::app::{App, Level, Problem};
+use crate::catalog::{Found, Model, BOARD_AUDIO, PHYS_INVALID};
+use crate::cec::msg::*;
+use crate::cec::sys::{self, Adapter, AdapterEvent, Msg};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{oneshot, Notify};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CecError {
+    Offline,
+    Nack,
+    NoResponse,
+    FeatureAbort(u8),
+    Io(String),
+}
+
+impl CecError {
+    /// Error code in replies (design 3.6).
+    pub fn code(&self) -> &'static str {
+        match self {
+            CecError::Offline => "offline",
+            CecError::Nack => "nack",
+            CecError::NoResponse => "no_response",
+            CecError::FeatureAbort(_) => "feature_abort",
+            CecError::Io(_) => "busy",
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            CecError::Offline => "The CEC adapter is not ready".into(),
+            CecError::Nack => "The device did not acknowledge".into(),
+            CecError::NoResponse => "The device did not answer".into(),
+            CecError::FeatureAbort(r) => format!("The device refused the command (reason {r})"),
+            CecError::Io(e) => e.clone(),
+        }
+    }
+}
+
+struct Waiter {
+    from: Option<u8>,
+    opcode: u8,
+    asked: u8,
+    tx: oneshot::Sender<Msg>,
+}
+
+#[derive(Default)]
+pub struct Bus {
+    adapter: Mutex<Option<Arc<Adapter>>>,
+    /// Serializes transmits; holds the last send time per destination.
+    tx_lock: tokio::sync::Mutex<HashMap<u8, Instant>>,
+    pending: Mutex<HashMap<u32, oneshot::Sender<u8>>>,
+    waiters: Mutex<Vec<Waiter>>,
+    own_la: AtomicU8,
+    probing: Mutex<HashSet<u8>>,
+    pub rescan: Notify,
+    caps: AtomicU8,
+}
+
+const CAPS_NEEDS_HPD: u8 = 1;
+const CAPS_PHYS_ADDR: u8 = 2;
+
+impl Bus {
+    pub fn is_up(&self) -> bool {
+        self.adapter.lock().unwrap().is_some()
+    }
+
+    pub fn own_la(&self) -> u8 {
+        self.own_la.load(Ordering::Relaxed)
+    }
+
+    fn adapter(&self) -> Result<Arc<Adapter>, CecError> {
+        self.adapter.lock().unwrap().clone().ok_or(CecError::Offline)
+    }
+
+    /// Send one frame and wait for the acknowledgement. `gap_ms`: minimum time since the
+    /// previous frame to the same destination (vendor quirk).
+    pub async fn send_as(&self, from: u8, to: u8, data: &[u8], gap_ms: u64) -> Result<(), CecError> {
+        let adapter = self.adapter()?;
+        let status_rx = {
+            let mut last = self.tx_lock.lock().await;
+            if let Some(wait) = last.get(&to).and_then(|t| Duration::from_millis(gap_ms).checked_sub(t.elapsed())) {
+                tokio::time::sleep(wait).await;
+            }
+            let seq = adapter.transmit(from, to, data).map_err(|e| CecError::Io(e.to_string()))?;
+            // No await between transmit and insert: the reader cannot see the result first.
+            let (tx, rx) = oneshot::channel();
+            self.pending.lock().unwrap().insert(seq, tx);
+            last.insert(to, Instant::now());
+            rx
+        };
+        match tokio::time::timeout(Duration::from_secs(3), status_rx).await {
+            Ok(Ok(status)) if status & sys::TX_OK != 0 => Ok(()),
+            Ok(Ok(status)) if status & sys::TX_NACK != 0 => Err(CecError::Nack),
+            Ok(Ok(status)) => Err(CecError::Io(format!("transmit failed (status {status:#x})"))),
+            _ => Err(CecError::Io("no transmit result".into())),
+        }
+    }
+
+    /// Send and wait for a reply with `reply` (or a Feature Abort of the request).
+    pub async fn request_as(
+        &self,
+        from: u8,
+        to: u8,
+        data: &[u8],
+        reply: u8,
+        gap_ms: u64,
+        timeout: Duration,
+    ) -> Result<Msg, CecError> {
+        let (tx, rx) = oneshot::channel();
+        let asked = data.first().copied().unwrap_or(0);
+        let reply_from = (to != LA_BROADCAST).then_some(to);
+        self.waiters.lock().unwrap().push(Waiter { from: reply_from, opcode: reply, asked, tx });
+        let sent = self.send_as(from, to, data, gap_ms).await;
+        let result = match sent {
+            Err(e) => Err(e),
+            Ok(()) => match tokio::time::timeout(timeout, rx).await {
+                Ok(Ok(m)) if m.opcode() == Some(FEATURE_ABORT) => {
+                    Err(CecError::FeatureAbort(m.params().get(1).copied().unwrap_or(0)))
+                }
+                Ok(Ok(m)) => Ok(m),
+                _ => Err(CecError::NoResponse),
+            },
+        };
+        self.waiters.lock().unwrap().retain(|w| !w.tx.is_closed());
+        result
+    }
+
+    /// Hand a received message to whoever waits for it. True for transmit results.
+    fn complete(&self, m: &Msg) -> bool {
+        if m.is_tx_result() {
+            if let Some(tx) = self.pending.lock().unwrap().remove(&m.sequence) {
+                let _ = tx.send(m.tx_status);
+            }
+            return true;
+        }
+        let Some(op) = m.opcode() else { return false };
+        let abort_of = (op == FEATURE_ABORT).then(|| m.params().first().copied()).flatten();
+        let mut waiters = self.waiters.lock().unwrap();
+        let matches =
+            |w: &Waiter| w.from.is_none_or(|f| f == m.initiator()) && (w.opcode == op || abort_of == Some(w.asked));
+        while let Some(i) = waiters.iter().position(matches) {
+            let _ = waiters.swap_remove(i).tx.send(*m);
+        }
+        false
+    }
+}
+
+// ---------------------------------------------------------------- sending helpers
+
+fn gap_for(app: &App, la: u8) -> u64 {
+    let cfg = app.cfg();
+    let model = app.model.lock().unwrap();
+    let vendor = model.id_of(la).and_then(|id| model.devices.get(&id).and_then(|d| d.vendor));
+    crate::quirks::for_vendor(vendor, &cfg.quirks).min_gap_ms
+}
+
+pub async fn send(app: &App, to: u8, data: &[u8]) -> Result<(), CecError> {
+    app.bus.send_as(app.bus.own_la(), to, data, gap_for(app, to)).await
+}
+
+pub async fn request(app: &App, to: u8, data: &[u8], reply: u8) -> Result<Msg, CecError> {
+    app.bus.request_as(app.bus.own_la(), to, data, reply, gap_for(app, to), Duration::from_secs(1)).await
+}
+
+/// Press and release a remote key on a device.
+pub async fn key(app: &App, to: u8, code: u8, operand: Option<u8>) -> Result<(), CecError> {
+    let mut press = vec![USER_CONTROL_PRESSED, code];
+    press.extend(operand);
+    send(app, to, &press).await?;
+    send(app, to, &[USER_CONTROL_RELEASED]).await
+}
+
+// ---------------------------------------------------------------- tasks
+
+pub async fn run(app: Arc<App>) {
+    tokio::spawn(poll_power(app.clone()));
+    tokio::spawn(rescan(app.clone()));
+    loop {
+        let device = app.cfg().cec.device;
+        match open(&app, &device) {
+            Ok(adapter) => {
+                app.clear_problem("cec");
+                *app.bus.adapter.lock().unwrap() = Some(adapter.clone());
+                app.bus.rescan.notify_one();
+                app.notify();
+                if let Err(e) = read(&app, &adapter).await {
+                    log::warn!("CEC adapter {device}: {e}");
+                }
+                *app.bus.adapter.lock().unwrap() = None;
+                app.notify();
+            }
+            Err(e) => app.set_problem(
+                Problem::new("cec", Level::Error, format!("Cannot open the CEC adapter {device}"), e.to_string()).fix(
+                    &[
+                        "ls /dev/cec*   # which adapters exist?",
+                        "# Docker: add the device (devices: - /dev/cec0); Raspberry Pi: dtoverlay=vc4-kms-v3d",
+                    ],
+                ),
+            ),
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+}
+
+fn open(app: &Arc<App>, device: &str) -> std::io::Result<Arc<Adapter>> {
+    let cfg = app.cfg();
+    let adapter = Adapter::open(device)?;
+    let caps = adapter.caps()?;
+    let mut flags = 0;
+    if caps.capabilities & sys::CAP_NEEDS_HPD != 0 {
+        flags |= CAPS_NEEDS_HPD;
+    }
+    if caps.capabilities & sys::CAP_PHYS_ADDR != 0 {
+        flags |= CAPS_PHYS_ADDR;
+    }
+    app.bus.caps.store(flags, Ordering::Relaxed);
+    log::info!("CEC adapter {device}: driver {}", caps.driver());
+    adapter.set_mode(sys::MODE_INITIATOR | sys::MODE_EXCL_FOLLOWER)?;
+    let own = match cfg.cec.device_type.as_str() {
+        "recorder" => (sys::LOG_ADDR_TYPE_RECORD, sys::PRIM_DEV_RECORD),
+        "tuner" => (sys::LOG_ADDR_TYPE_TUNER, sys::PRIM_DEV_TUNER),
+        _ => (sys::LOG_ADDR_TYPE_PLAYBACK, sys::PRIM_DEV_PLAYBACK),
+    };
+    let mut types = vec![own];
+    if cfg.cec.audio_system && caps.available_log_addrs >= 2 {
+        types.push((sys::LOG_ADDR_TYPE_AUDIOSYSTEM, sys::PRIM_DEV_AUDIOSYSTEM));
+    } else if cfg.cec.audio_system {
+        log::warn!("the adapter can claim only one logical address: no virtual audio system");
+    }
+    // Silent start (design 7.1): only claim addresses; never announce a source.
+    adapter.claim(&cfg.osd_name(), &types)?;
+    if cfg.cec.monitor_all {
+        if caps.capabilities & sys::CAP_MONITOR_ALL == 0 {
+            app.set_problem(Problem::new(
+                "monitor_all",
+                Level::Warning,
+                "Monitor mode is not supported",
+                format!("The {} driver cannot see messages between other devices.", caps.driver()),
+            ));
+        } else {
+            tokio::spawn(monitor(app.clone(), device.to_string()));
+        }
+    }
+    Ok(Arc::new(adapter))
+}
+
+/// Read messages and adapter events until the adapter fails.
+async fn read(app: &Arc<App>, adapter: &Adapter) -> std::io::Result<()> {
+    update_addresses(app, adapter);
+    loop {
+        tokio::select! {
+            m = adapter.receive() => on_receive(app, &m?),
+            ev = adapter.event() => match ev? {
+                AdapterEvent::StateChange => update_addresses(app, adapter),
+                AdapterEvent::LostMsgs(n) => log::warn!("CEC: the kernel dropped {n} messages"),
+            },
+        }
+    }
+}
+
+fn on_receive(app: &Arc<App>, m: &Msg) {
+    if app.bus.complete(m) {
+        return;
+    }
+    log::debug!("CEC rx {:x?}", &m.msg[..(m.len as usize).min(16)]);
+    let cfg = app.cfg();
+    let (events, answers, unknown) = {
+        let mut model = app.model.lock().unwrap();
+        let events = model.on_message(m, |v| crate::quirks::for_vendor(v, &cfg.quirks).power_debounce);
+        let answers = answers(&model, m);
+        let from = m.initiator();
+        let unknown = from != LA_BROADCAST && !model.own_las.contains(&from) && model.id_of(from).is_none();
+        (events, answers, unknown)
+    };
+    app.emit(events);
+    for (from, to, data) in answers {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let gap = gap_for(&app, to);
+            if let Err(e) = app.bus.send_as(from, to, &data, gap).await {
+                log::debug!("CEC answer {data:x?} to {to}: {}", e.message());
+            }
+        });
+    }
+    if unknown {
+        tokio::spawn(probe(app.clone(), m.initiator()));
+    }
+}
+
+/// Opcodes that answer something or need no answer: never Feature Abort them.
+const NO_ABORT: &[u8] = &[
+    FEATURE_ABORT,
+    USER_CONTROL_PRESSED,
+    USER_CONTROL_RELEASED,
+    DECK_CONTROL,
+    PLAY,
+    STANDBY,
+    REPORT_POWER_STATUS,
+    SET_OSD_NAME,
+    REPORT_AUDIO_STATUS,
+    SYSTEM_AUDIO_MODE_STATUS,
+    SET_SYSTEM_AUDIO_MODE,
+    REPORT_ARC_INITIATED,
+    REPORT_ARC_TERMINATED,
+    DECK_STATUS,
+    MENU_STATUS,
+    0x9e, // CEC Version
+    REPORT_FEATURES,
+];
+
+/// The board's answers as a playback device and, when on, as the virtual audio system.
+fn answers(model: &Model, m: &Msg) -> Vec<(u8, u8, Vec<u8>)> {
+    let Some(op) = m.opcode() else { return Vec::new() };
+    let (from, to) = (m.initiator(), m.destination());
+    let me = model.own_las.first().copied();
+    let audio = model.own_las.contains(&LA_AUDIO_SYSTEM).then_some(LA_AUDIO_SYSTEM);
+    let phys = model.own_phys.to_be_bytes();
+    let mut out = Vec::new();
+    if to == LA_BROADCAST {
+        let la = me.unwrap_or(LA_BROADCAST);
+        match op {
+            REQUEST_ACTIVE_SOURCE if model.board_active => {
+                out.push((la, LA_BROADCAST, vec![ACTIVE_SOURCE, phys[0], phys[1]]))
+            }
+            SET_STREAM_PATH if phys_param(m.params()) == Some(model.own_phys) => {
+                out.push((la, LA_BROADCAST, vec![ACTIVE_SOURCE, phys[0], phys[1]]))
+            }
+            _ => {}
+        }
+        return out;
+    }
+    if Some(to) == audio {
+        let board = model.devices.get(BOARD_AUDIO).map(|d| &d.live);
+        let status = board.map(|l| l.volume.unwrap_or(0) | if l.muted == Some(true) { 0x80 } else { 0 }).unwrap_or(0);
+        match op {
+            GIVE_AUDIO_STATUS => out.push((to, from, vec![REPORT_AUDIO_STATUS, status])),
+            GIVE_SYSTEM_AUDIO_MODE_STATUS => out.push((to, from, vec![SYSTEM_AUDIO_MODE_STATUS, 1])),
+            SYSTEM_AUDIO_MODE_REQUEST => {
+                let on = u8::from(!m.params().is_empty());
+                out.push((to, LA_BROADCAST, vec![SET_SYSTEM_AUDIO_MODE, on]));
+            }
+            INITIATE_ARC => out.push((to, from, vec![REPORT_ARC_INITIATED])),
+            TERMINATE_ARC => out.push((to, from, vec![REPORT_ARC_TERMINATED])),
+            GIVE_DEVICE_POWER_STATUS => out.push((to, from, vec![REPORT_POWER_STATUS, POWER_ON])),
+            _ if !NO_ABORT.contains(&op) => out.push((to, from, vec![FEATURE_ABORT, op, ABORT_UNRECOGNIZED])),
+            _ => {}
+        }
+        return out;
+    }
+    if Some(to) != me {
+        return out; // between other devices (monitor mode)
+    }
+    match op {
+        GIVE_DEVICE_POWER_STATUS => out.push((to, from, vec![REPORT_POWER_STATUS, POWER_ON])),
+        GIVE_DECK_STATUS => out.push((to, from, vec![DECK_STATUS, 0x1a])), // stop
+        MENU_REQUEST => out.push((to, from, vec![MENU_STATUS, 1])),        // deactivated
+        _ if !NO_ABORT.contains(&op) => out.push((to, from, vec![FEATURE_ABORT, op, ABORT_UNRECOGNIZED])),
+        _ => {}
+    }
+    out
+}
+
+/// Physical and logical addresses changed (TV on or off, claim finished).
+fn update_addresses(app: &Arc<App>, adapter: &Adapter) {
+    let phys = adapter.phys().unwrap_or(PHYS_INVALID);
+    let las = adapter.log_addrs().map(|l| l.claimed()).unwrap_or_default();
+    let cfg = app.cfg();
+    let caps = app.bus.caps.load(Ordering::Relaxed);
+    let (substitute, was_valid) = {
+        let mut model = app.model.lock().unwrap();
+        let was_valid = model.own_phys != PHYS_INVALID;
+        if phys != PHYS_INVALID {
+            model.own_phys = phys;
+            model.phys_substituted = false;
+            if model.learned.last_phys != Some(phys) {
+                model.learned.last_phys = Some(phys);
+                model.catalog_dirty = true;
+            }
+        } else if !model.phys_substituted {
+            model.own_phys = PHYS_INVALID;
+        }
+        model.own_las = las.clone();
+        let wanted = parse_phys(&cfg.cec.physical_address).or(model.learned.last_phys);
+        let substitute = (phys == PHYS_INVALID && caps & CAPS_PHYS_ADDR != 0).then_some(wanted).flatten();
+        (substitute, was_valid)
+    };
+    if let Some(&la) = las.first() {
+        app.bus.own_la.store(la, Ordering::Relaxed);
+    }
+    if let Some(p) = substitute {
+        match adapter.set_phys(p) {
+            Ok(()) => {
+                let mut model = app.model.lock().unwrap();
+                model.own_phys = p;
+                model.phys_substituted = true;
+                log::info!("TV off: using the saved physical address {}", phys_to_string(p));
+            }
+            Err(e) => log::debug!("cannot set the physical address: {e}"),
+        }
+    }
+    let valid = app.model.lock().unwrap().own_phys != PHYS_INVALID;
+    if !valid && caps & CAPS_NEEDS_HPD != 0 {
+        app.set_problem(
+            Problem::new(
+                "hpd",
+                Level::Warning,
+                "The TV is off or not connected: the board cannot send CEC",
+                "This adapter needs the HDMI hot-plug signal. Commands such as \"TV on\" fail until it is back.",
+            )
+            .fix(&[
+                "# Raspberry Pi (KMS): add to /boot/firmware/cmdline.txt: video=HDMI-A-1:D",
+                "# older firmware: hdmi_force_hotplug=1 in config.txt",
+            ]),
+        );
+    } else {
+        app.clear_problem("hpd");
+    }
+    log::info!("CEC addresses: physical {}, logical {las:?}", if valid { phys_to_string(phys) } else { "none".into() });
+    if valid && !was_valid {
+        app.bus.rescan.notify_one();
+    }
+    app.notify();
+}
+
+/// Poll every logical address: find new devices, notice gone ones. At start, every 10
+/// minutes and when asked.
+async fn rescan(app: Arc<App>) {
+    loop {
+        tokio::select! {
+            _ = app.bus.rescan.notified() => {}
+            _ = tokio::time::sleep(Duration::from_secs(600)) => {}
+        }
+        if !app.bus.is_up() {
+            continue;
+        }
+        for la in 0..LA_BROADCAST {
+            if app.model.lock().unwrap().own_las.contains(&la) {
+                continue;
+            }
+            match send(&app, la, &[]).await {
+                Ok(()) => {
+                    let seen = app.model.lock().unwrap().seen(la);
+                    match seen {
+                        Some(event) => app.emit(event.into_iter().collect()),
+                        None => probe(app.clone(), la).await,
+                    }
+                }
+                Err(CecError::Nack) => {
+                    let event = app.model.lock().unwrap().missed(la);
+                    app.emit(event.into_iter().collect());
+                }
+                Err(_) => {}
+            }
+        }
+    }
+}
+
+async fn poll_power(app: Arc<App>) {
+    loop {
+        let cfg = app.cfg();
+        tokio::time::sleep(Duration::from_secs(cfg.cec.power_poll_secs)).await;
+        for id in &cfg.cec.power_poll {
+            let Some(la) = app.model.lock().unwrap().la_of(id) else { continue };
+            if let Err(CecError::Nack) = request(&app, la, &[GIVE_DEVICE_POWER_STATUS], REPORT_POWER_STATUS).await {
+                let event = app.model.lock().unwrap().missed(la);
+                app.emit(event.into_iter().collect());
+            }
+        }
+    }
+}
+
+/// Identify a device and test what it can do.
+pub async fn probe(app: Arc<App>, la: u8) {
+    if !app.bus.probing.lock().unwrap().insert(la) {
+        return;
+    }
+    let phys =
+        request(&app, la, &[GIVE_PHYSICAL_ADDR], REPORT_PHYSICAL_ADDR).await.ok().and_then(|m| phys_param(m.params()));
+    let osd_name = request(&app, la, &[GIVE_OSD_NAME], SET_OSD_NAME)
+        .await
+        .map(|m| String::from_utf8_lossy(m.params()).trim().to_string())
+        .unwrap_or_else(|_| kind_of(la).replace('_', " "));
+    let vendor =
+        request(&app, la, &[GIVE_DEVICE_VENDOR_ID], DEVICE_VENDOR_ID).await.ok().and_then(|m| match m.params() {
+            [a, b, c, ..] => Some(u32::from_be_bytes([0, *a, *b, *c])),
+            _ => None,
+        });
+    let id = app.model.lock().unwrap().bind(Found { la, phys, osd_name, vendor });
+    log::info!("CEC device {id} at logical address {la}");
+    app.emit(vec![crate::catalog::event(&id, "device_added", serde_json::json!(la), "cec")]);
+
+    probe_cap(&app, &id, la, &[GIVE_DEVICE_POWER_STATUS], REPORT_POWER_STATUS, "power").await;
+    if la == LA_AUDIO_SYSTEM {
+        probe_cap(&app, &id, la, &[GIVE_AUDIO_STATUS], REPORT_AUDIO_STATUS, "volume").await;
+        probe_cap(&app, &id, la, &[GIVE_SYSTEM_AUDIO_MODE_STATUS], SYSTEM_AUDIO_MODE_STATUS, "system_audio").await;
+        probe_absolute_volume(&app, &id, la).await;
+    }
+    app.bus.probing.lock().unwrap().remove(&la);
+    app.emit(Vec::new());
+}
+
+async fn probe_cap(app: &App, id: &str, la: u8, ask: &[u8], reply: u8, cap: &str) {
+    match request(app, la, ask, reply).await {
+        Ok(_) => app.model.lock().unwrap().confirm_cap(id, cap),
+        Err(CecError::FeatureAbort(ABORT_UNRECOGNIZED)) => app.model.lock().unwrap().remove_cap(id, cap),
+        Err(_) => {} // asleep or busy: keep what we have (design 7.3)
+    }
+}
+
+/// CEC 2.0 "Set Audio Volume Level": set the current level again; no Feature Abort means
+/// the receiver supports it.
+async fn probe_absolute_volume(app: &App, id: &str, la: u8) {
+    let level = app.model.lock().unwrap().devices.get(id).and_then(|d| d.live.volume);
+    let Some(level) = level else { return };
+    // Aborted, or not reachable: steps only.
+    if let Err(CecError::NoResponse) = request(app, la, &[SET_AUDIO_VOLUME_LEVEL, level], FEATURE_ABORT).await {
+        app.model.lock().unwrap().confirm_cap(id, "volume_absolute");
+    }
+}
+
+/// Second handle in monitor mode: messages between other devices (design 8.1).
+async fn monitor(app: Arc<App>, device: String) {
+    let adapter = match Adapter::open(&device).and_then(|a| a.set_mode(sys::MODE_MONITOR_ALL).map(|_| a)) {
+        Ok(a) => a,
+        Err(e) => {
+            log::warn!("monitor mode on {device}: {e} (needs CAP_NET_ADMIN)");
+            return;
+        }
+    };
+    while let Ok(m) = adapter.receive().await {
+        let to = m.destination();
+        let ours = to == LA_BROADCAST || app.model.lock().unwrap().own_las.contains(&to);
+        if !ours && !m.is_tx_result() {
+            let cfg = app.cfg();
+            let events =
+                app.model.lock().unwrap().on_message(&m, |v| crate::quirks::for_vendor(v, &cfg.quirks).power_debounce);
+            app.emit(events);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(from: u8, to: u8, data: &[u8]) -> Msg {
+        let mut m = Msg::default();
+        m.msg[0] = (from << 4) | to;
+        m.msg[1..=data.len()].copy_from_slice(data);
+        m.len = data.len() as u32 + 1;
+        m
+    }
+
+    #[test]
+    fn playback_answers() {
+        let model = Model { own_phys: 0x2000, own_las: vec![4], ..Default::default() };
+        assert_eq!(answers(&model, &msg(0, 4, &[GIVE_DECK_STATUS, 1])), vec![(4, 0, vec![DECK_STATUS, 0x1a])]);
+        assert!(answers(&model, &msg(0, 15, &[REQUEST_ACTIVE_SOURCE])).is_empty());
+        assert_eq!(answers(&model, &msg(0, 4, &[0x99])), vec![(4, 0, vec![FEATURE_ABORT, 0x99, 0])]);
+        assert!(answers(&model, &msg(0, 4, &[FEATURE_ABORT, 0x8f, 0])).is_empty());
+        let stream = answers(&model, &msg(0, 15, &[SET_STREAM_PATH, 0x20, 0x00]));
+        assert_eq!(stream, vec![(4, 15, vec![ACTIVE_SOURCE, 0x20, 0x00])]);
+    }
+
+    #[test]
+    fn virtual_audio_system_answers() {
+        let mut model = Model { own_phys: 0x2000, own_las: vec![4, 5], ..Default::default() };
+        let mut board = crate::catalog::board_audio();
+        board.live.volume = Some(42);
+        model.devices.insert(BOARD_AUDIO.into(), board);
+        assert_eq!(answers(&model, &msg(0, 5, &[GIVE_AUDIO_STATUS])), vec![(5, 0, vec![REPORT_AUDIO_STATUS, 42])]);
+        assert_eq!(answers(&model, &msg(0, 5, &[INITIATE_ARC])), vec![(5, 0, vec![REPORT_ARC_INITIATED])]);
+    }
+}
