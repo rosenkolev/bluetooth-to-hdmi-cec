@@ -326,7 +326,8 @@ fn discovery(app: &App, catalog: &peerlink::Devices, prefix: &str, key_buttons: 
             let id = format!("{node}_{}_{cap}", d.id);
             let mut e = json!({
                 "unique_id": id,
-                "object_id": format!("{}_{}", d.name, cap).to_lowercase(),
+                // Only used when HA first creates the entity; the unique id keeps it after that.
+                "default_entity_id": format!("{component}.{}", slug(&format!("{}_{cap}", d.name))),
                 "name": name,
                 "device": device,
                 "availability": availability,
@@ -444,6 +445,12 @@ fn discovery(app: &App, catalog: &peerlink::Devices, prefix: &str, key_buttons: 
         }
     }
     out
+}
+
+/// "LG TV_power" -> "lg_tv_power".
+fn slug(s: &str) -> String {
+    let s: String = s.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
+    s.split('_').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("_")
 }
 
 /// MQTT broker from the Home Assistant Supervisor, when running as a Home Assistant app.
