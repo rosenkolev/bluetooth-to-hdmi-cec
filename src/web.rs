@@ -310,17 +310,17 @@ mod tests {
         assert_eq!(run(Method::GET, "/api/state", None, &evil, lan, ""), Err(StatusCode::FORBIDDEN));
         assert!(run(Method::GET, "/api/state", None, &headers(&[("host", "tv.example.org")]), lan, "").is_ok());
         // Token: header, query (event stream), and the health check without it.
-        assert_eq!(run(Method::GET, "/api/state", None, &ip_host, lan, "s3cret"), Err(StatusCode::UNAUTHORIZED));
-        assert!(run(Method::GET, "/api/events", Some("token=s3cret"), &ip_host, lan, "s3cret").is_ok());
-        assert!(run(Method::GET, "/api/info", None, &ip_host, lan, "s3cret").is_ok());
-        assert!(run(Method::GET, "/cec1/api/info", None, &ip_host, lan, "s3cret").is_ok());
-        assert_eq!(run(Method::GET, "/cec1/api/state", None, &ip_host, lan, "s3cret"), Err(StatusCode::UNAUTHORIZED));
-        let bearer = headers(&[("host", "pi.local"), ("authorization", "Bearer s3cret")]);
-        assert!(run(Method::POST, "/api/cmd", None, &bearer, lan, "s3cret").is_ok());
+        assert_eq!(run(Method::GET, "/api/state", None, &ip_host, lan, "hunter2"), Err(StatusCode::UNAUTHORIZED));
+        assert!(run(Method::GET, "/api/events", Some("token=hunter2"), &ip_host, lan, "hunter2").is_ok());
+        assert!(run(Method::GET, "/api/info", None, &ip_host, lan, "hunter2").is_ok());
+        assert!(run(Method::GET, "/cec1/api/info", None, &ip_host, lan, "hunter2").is_ok());
+        assert_eq!(run(Method::GET, "/cec1/api/state", None, &ip_host, lan, "hunter2"), Err(StatusCode::UNAUTHORIZED));
+        let bearer = headers(&[("host", "pi.local"), ("authorization", "Bearer hunter2")]);
+        assert!(run(Method::POST, "/api/cmd", None, &bearer, lan, "hunter2").is_ok());
         // A forged ingress header does not help; the ingress proxy's address does.
         let forged = headers(&[("host", "pi.local"), ("x-ingress-path", "/x")]);
-        assert_eq!(run(Method::GET, "/api/state", None, &forged, lan, "s3cret"), Err(StatusCode::UNAUTHORIZED));
-        assert!(run(Method::GET, "/api/state", None, &forged, [172, 30, 32, 2], "s3cret").is_ok());
+        assert_eq!(run(Method::GET, "/api/state", None, &forged, lan, "hunter2"), Err(StatusCode::UNAUTHORIZED));
+        assert!(run(Method::GET, "/api/state", None, &forged, [172, 30, 32, 2], "hunter2").is_ok());
         // Only same-origin changes.
         let same_site = headers(&[("host", "pi.local"), ("sec-fetch-site", "same-site")]);
         assert_eq!(run(Method::POST, "/api/pair", None, &same_site, lan, ""), Err(StatusCode::FORBIDDEN));

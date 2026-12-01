@@ -3,7 +3,7 @@
 use crate::app::{App, Level, Peer, Problem};
 use crate::catalog::BUS;
 use peerlink::{Action, Command, Info, RepeatFilter, Target};
-use rumqttc::{AsyncClient, Event, LastWill, MqttOptions, Packet, QoS, TlsConfiguration, Transport};
+use rumqttc::{AsyncClient, Event, LastWill, MqttOptions, Packet, QoS};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -43,17 +43,6 @@ pub async fn run(app: Arc<App>) {
         opts.set_credentials(cfg.mqtt.username.clone(), cfg.mqtt.password.clone());
     }
     opts.set_last_will(LastWill::new(avail.clone(), "offline", QoS::AtLeastOnce, true));
-    if cfg.mqtt.tls {
-        match tls_config(&cfg.mqtt.ca_file) {
-            Ok(t) => {
-                opts.set_transport(Transport::tls_with_config(t));
-            }
-            Err(e) => {
-                app.set_problem(Problem::new("mqtt", Level::Error, "MQTT TLS setup failed", e));
-                return;
-            }
-        }
-    }
     let (client, mut eventloop) = AsyncClient::new(opts, 128);
     *app.mqtt.lock().unwrap() = Some(client.clone());
     tokio::spawn(publisher(app.clone(), client.clone()));
@@ -84,21 +73,6 @@ pub async fn run(app: Arc<App>) {
             }
         }
     }
-}
-
-fn tls_config(ca_file: &str) -> Result<TlsConfiguration, String> {
-    use rustls::pki_types::pem::PemObject;
-    use rustls::pki_types::CertificateDer;
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in CertificateDer::pem_file_iter(ca_file).map_err(|e| format!("{ca_file}: {e}"))? {
-        roots.add(cert.map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    }
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| e.to_string())?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(TlsConfiguration::Rustls(Arc::new(config)))
 }
 
 async fn announce(app: &App, client: &AsyncClient) {
@@ -539,7 +513,6 @@ fn supervisor_mqtt() -> Option<crate::config::MqttConfig> {
         port: d.get("port").and_then(|p| p.as_u64()).unwrap_or(1883) as u16,
         username: text("username"),
         password: text("password"),
-        tls: d.get("ssl").and_then(|s| s.as_bool()).unwrap_or(false),
         ..Default::default()
     })
 }

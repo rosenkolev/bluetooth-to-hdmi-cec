@@ -87,9 +87,6 @@ pub struct MqttConfig {
     pub port: u16,
     pub username: String,
     pub password: String,
-    pub tls: bool,
-    /// CA certificates (PEM) for TLS.
-    pub ca_file: String,
     pub discovery_prefix: String,
 }
 
@@ -162,8 +159,6 @@ impl Default for MqttConfig {
             port: 1883,
             username: String::new(),
             password: String::new(),
-            tls: false,
-            ca_file: "/etc/ssl/certs/ca-certificates.crt".into(),
             discovery_prefix: "homeassistant".into(),
         }
     }

@@ -90,7 +90,7 @@ Data topics live under the app's own base, `<app>/<node>/`, for example `bluetoo
 - Connect with a **clean session**. Commands sent while the gateway was offline are never queued and never run late.
 - **Ignore any `cmd` message that has the retain flag.** A retained command would otherwise run again on every restart.
 - **Drop repeats.** Remember `(from, id)` for 60 s and skip a second delivery (QoS 1 can deliver twice), so `toggle` or `volume: "up"` never runs twice.
-- TLS to the broker is supported (`mqtt.tls`, `mqtt.ca_file`).
+- No TLS to the broker, as in bluetooth-to-speaker: rumqttc 0.25's TLS stack depends on a `rustls-webpki` with open advisories. The broker is on the LAN.
 
 ### 3.2 `info`
 
@@ -271,7 +271,7 @@ Rules:
 
 - MQTT has no sender identity, so `from` is not verified. Anyone who can publish to the broker can send commands, the same as for any MQTT device in Home Assistant. The broker's login and access lists are the real protection; the HA Mosquitto app requires a login.
 - Replies always go to `reply/<from>` under the gateway's own base, so a command cannot make the gateway publish anywhere else (for example into `homeassistant/` to create fake entities).
-- The HTTP API (section 12) has no login by default, like the speaker. `http.token` turns on a bearer token (`Authorization: Bearer`, or `?token=` for the event stream) for every call except `GET /api/info` (health check) and HA ingress. Ingress is recognised by the address of the ingress proxy (172.30.32.2), never by a header. Requests whose Host is not an IP address, `localhost`, `*.local` or listed in `http.allowed_hosts` are refused (DNS rebinding), and changes are accepted only from the same origin.
+- The HTTP API (section 12) has no login by default, like the speaker. `http.token` turns on a bearer token (`Authorization: Bearer`, or `?token=` for the event stream) for every call except `GET /api/info` (health check) and HA ingress. Ingress is recognized by the address of the ingress proxy (172.30.32.2), never by a header. Requests whose Host is not an IP address, `localhost`, `*.local` or listed in `http.allowed_hosts` are refused (DNS rebinding), and changes are accepted only from the same origin.
 - Mounting `/dev/input` (section 13) lets the container read every input device on the host, including a keyboard. The code only opens paired phones, but the permission is wider. Leave HID off (`hid.enabled: false`) when no phone keys are needed.
 - `cec.allow_raw` (off by default) allows sending raw CEC frames over HTTP for debugging.
 
@@ -361,7 +361,7 @@ No libcec. The most common user complaints about CEC on a Pi come from libcec bu
 - on a Pi, a setup problem reports a lost address and suggests forcing hot-plug (`video=HDMI-A-1:D` on the kernel command line, or `hdmi_force_hotplug=1` on older firmware);
 - claims its logical address again on every `CEC_EVENT_STATE_CHANGE`.
 
-## 7. CEC behaviour
+## 7. CEC behavior
 
 ### 7.1 The gateway's own role on the bus
 
@@ -525,13 +525,13 @@ CEC support differs a lot between vendors, and this is the biggest source of use
 | LG (SimpLink) | `0x00E091` | Does not honour Standby reliably. With other devices on the bus it turns itself back on about 5 s after power-off. Sends no message when turned off by its remote. | `power: standby` also sends User Control "Power Off Function" (0x6C). Re-wake guard: if the TV turns on again within 10 s of a standby the gateway sent, send standby once more. Polling is the only source of truth for power. |
 | Sony (BRAVIA Sync) | `0x080046` | "Standby linked to TV" only works reliably with Sony devices. | Built in for every vendor: the gateway always sends Standby to each device directly, never relies on a broadcast. |
 | TCL | unknown, match by OSD name until known | Sends volume keys only after the ARC handshake. | Built in: the virtual audio system (8.6) always answers the ARC handshake. |
-| Philips | `0x00903E` | Known in libcec for vendor-specific key handling. | Placeholder: collect reports before adding behaviour. |
-| Panasonic (VIERA Link) | `0x008045` | Known in libcec for vendor-specific commands. | Placeholder: collect reports before adding behaviour. |
+| Philips | `0x00903E` | Known in libcec for vendor-specific key handling. | Placeholder: collect reports before adding behavior. |
+| Panasonic (VIERA Link) | `0x008045` | Known in libcec for vendor-specific commands. | Placeholder: collect reports before adding behavior. |
 | Denon / Marantz | `0x0005CD` | 0x6A input selection support varies by model. | Learn (8.5) decides per receiver. |
 | Yamaha | `0x00A0DE` | Same. | Same. |
 | Onkyo / Pioneer | `0x0009B0` / `0x00E036` | Same. | Same. |
 
-Quirk fields: `min_gap_ms`, `power_settle_ms`, `power_debounce` (reports needed before a power change counts), `standby_extra_key`, `rewake_guard_secs`, `resend_system_audio_after_tv_on`. The gateway UI shows which quirks are active for each device, and the debug log names the quirk whenever one changes behaviour.
+Quirk fields: `min_gap_ms`, `power_settle_ms`, `power_debounce` (reports needed before a power change counts), `standby_extra_key`, `rewake_guard_secs`, `resend_system_audio_after_tv_on`. The gateway UI shows which quirks are active for each device, and the debug log names the quirk whenever one changes behavior.
 
 ## 11. bluetooth-to-speaker as a consumer
 

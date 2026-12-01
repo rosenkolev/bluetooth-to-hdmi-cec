@@ -54,8 +54,7 @@ Environment values win over `config.json` and are never written to it.
 | `hid.keymap` | `{}` | evdev key name to CEC key name, for example `{"KEY_F1": "red"}` |
 | `bluetooth.agent` | `auto` | Pairing agent: `auto` (steps back when bluetooth-to-speaker runs on this host), `default`, `passive`, `off` |
 | `bluetooth.pairing_window_secs` | 120 | How long the board is visible after "Pair a phone" |
-| `mqtt.tls`, `mqtt.ca_file` | off | TLS to the broker, with the CA certificates in PEM |
-| `mqtt.discovery_prefix` | `homeassistant` | Home Assistant discovery prefix |
+| `mqtt.discovery_prefix` | `homeassistant` | Home Assistant discovery prefix. The broker is reached without TLS, as in bluetooth-to-speaker. |
 | `ha.key_buttons` | arrows, OK, back, home | Remote keys offered as Home Assistant buttons |
 | `quirks` | `{}` | Overrides per vendor id, for example `{"0000F0": {"min_gap_ms": 400}}` |
 

@@ -13,8 +13,6 @@ startup: services
 host_network: true
 # The host's Bluetooth service (BlueZ), for pairing phones.
 host_dbus: true
-# Phone keys (Bluetooth keyboards).
-input: true
 devices:
   - /dev/cec0
   - /dev/cec1
