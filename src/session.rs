@@ -440,7 +440,7 @@ mod tests {
     fn app_with_session(last_cmd_ago: Duration) -> Arc<App> {
         let dir = std::env::temp_dir().join(format!("b2c-session-{}-{}", std::process::id(), crate::app::now_millis()));
         std::fs::create_dir_all(&dir).unwrap();
-        let app = App::new(dir, crate::config::Config::default());
+        let app = App::new(0, "/dev/cec0".into(), dir, crate::config::Config::default());
         app.sessions.lock().unwrap().list.push(Session {
             owner: "speaker".into(),
             name: "main".into(),

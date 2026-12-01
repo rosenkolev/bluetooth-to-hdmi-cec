@@ -15,6 +15,10 @@ pub struct Config {
     pub ha: HaConfig,
     /// Quirk overrides by vendor id, e.g. `"0000F0": {"min_gap_ms": 400}`.
     pub quirks: BTreeMap<String, crate::quirks::QuirkOverride>,
+    /// The file exists but could not be read: saving is off, so the defaults in use never
+    /// replace it.
+    #[serde(skip)]
+    pub unreadable: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -30,8 +34,8 @@ pub struct HttpConfig {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CecConfig {
-    /// Adapter, e.g. /dev/cec0.
-    pub device: String,
+    /// Use this HDMI port. A turned off port is still found and shown, but not opened.
+    pub enabled: bool,
     /// How the board shows up on the bus: playback, recorder or tuner.
     pub device_type: String,
     /// Physical address to use when the adapter has none (TV off), e.g. "2.0.0.0". Empty: from EDID.
@@ -109,6 +113,7 @@ impl Default for Config {
                 key_buttons: ["up", "down", "left", "right", "ok", "back", "home"].map(String::from).to_vec(),
             },
             quirks: BTreeMap::new(),
+            unreadable: false,
         }
     }
 }
@@ -122,7 +127,7 @@ impl Default for HttpConfig {
 impl Default for CecConfig {
     fn default() -> Self {
         CecConfig {
-            device: "/dev/cec0".into(),
+            enabled: true,
             device_type: "playback".into(),
             physical_address: String::new(),
             osd_name: String::new(),
@@ -170,56 +175,53 @@ impl Default for HaConfig {
     }
 }
 
-/// Set when the settings file exists but could not be read: saving is off, so the
-/// defaults in use never replace it.
-pub static UNREADABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 impl Config {
     pub fn path(data_dir: &Path) -> PathBuf {
         data_dir.join("config.json")
     }
 
     fn from_file(data_dir: &Path) -> std::io::Result<Config> {
-        Ok(crate::store::load::<Config>(&Self::path(data_dir))?.unwrap_or_else(|| {
-            let mut c = Config::default();
-            if let Ok(v) = std::env::var("GATEWAY_NAME") {
-                c.name = v;
-            }
-            c
-        }))
+        Ok(crate::store::load::<Config>(&Self::path(data_dir))?.unwrap_or_default())
     }
 
     /// Settings before the privilege drop, when the file may not be readable yet: only the
-    /// port and the CEC device are used. Never turns saving off.
+    /// HTTP port is used.
     pub fn peek(data_dir: &Path) -> Config {
         let mut cfg = Self::from_file(data_dir).unwrap_or_default();
         cfg.apply_env();
         cfg
     }
 
-    pub fn load(data_dir: &Path) -> Config {
-        let mut cfg = match Self::from_file(data_dir) {
-            Ok(c) => {
-                UNREADABLE.store(false, std::sync::atomic::Ordering::Relaxed);
-                c
-            }
-            Err(e) => {
-                log::error!("cannot read {}: {e}; using defaults and not saving", Self::path(data_dir).display());
-                UNREADABLE.store(true, std::sync::atomic::Ordering::Relaxed);
-                Config::default()
-            }
-        };
+    /// Settings of the gateway on `/dev/cec{hdmi}`.
+    pub fn load(data_dir: &Path, hdmi: u32) -> Config {
+        let mut cfg = Self::from_file(data_dir).unwrap_or_else(|e| {
+            log::error!("cannot read {}: {e}; using defaults and not saving", Self::path(data_dir).display());
+            Config { unreadable: true, ..Config::default() }
+        });
         cfg.apply_env();
         cfg.sanitize();
+        if cfg.name.trim().is_empty() {
+            cfg.name = match (env_var("GATEWAY_NAME"), hdmi) {
+                (Some(name), 0) => name,
+                (Some(name), n) => format!("{name} HDMI {}", n + 1),
+                (None, n) => default_name(n),
+            };
+        }
         cfg
     }
 
-    /// Deployment settings: the environment always wins, but is never written to the file.
+    /// Settings of the whole board, not of one HDMI port: they come from the main config.
+    pub fn share_board_settings(&mut self, main: &Config) {
+        self.http = main.http.clone();
+        self.mqtt = main.mqtt.clone();
+        self.bluetooth = main.bluetooth.clone();
+        self.hid = main.hid.clone();
+    }
+
+    /// Deployment settings: the environment always wins (empty means unset, as app stores
+    /// fill in blank fields), but is never written to the file.
     fn apply_env(&mut self) {
-        let env = |k: &str| std::env::var(k).ok();
-        if let Some(v) = env("CEC_DEVICE") {
-            self.cec.device = v;
-        }
+        let env = env_var;
         if let Some(v) = env("BT_ADAPTER") {
             self.bluetooth.adapter = v;
         }
@@ -246,11 +248,8 @@ impl Config {
 
     /// This config with the values that came from the environment put back to `file`.
     fn without_env(&self, file: &Config) -> Config {
-        let env = |k: &str| std::env::var(k).is_ok();
+        let env = |k: &str| env_var(k).is_some();
         let mut out = self.clone();
-        if env("CEC_DEVICE") {
-            out.cec.device = file.cec.device.clone();
-        }
         if env("BT_ADAPTER") {
             out.bluetooth.adapter = file.bluetooth.adapter.clone();
         }
@@ -274,9 +273,6 @@ impl Config {
     }
 
     pub fn sanitize(&mut self) {
-        if self.name.trim().is_empty() {
-            self.name = default_name(&self.cec.device);
-        }
         if !["playback", "recorder", "tuner"].contains(&self.cec.device_type.as_str()) {
             self.cec.device_type = "playback".into();
         }
@@ -298,7 +294,7 @@ impl Config {
     }
 
     pub fn save(&self, data_dir: &Path) {
-        if UNREADABLE.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.unreadable {
             return; // the user's settings are there; defaults must not replace them
         }
         let file = Self::from_file(data_dir).unwrap_or_default();
@@ -306,16 +302,20 @@ impl Config {
     }
 }
 
+/// An environment variable; empty counts as unset.
+fn env_var(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
+}
+
 /// Board model plus the HDMI port: "Raspberry Pi 4 Model B HDMI 1". `/dev/cec0` is HDMI 1.
-fn default_name(device: &str) -> String {
+fn default_name(hdmi: u32) -> String {
     let model = std::fs::read_to_string("/proc/device-tree/model")
         .map(|s| s.trim_end_matches('\0').trim().to_string())
         .ok()
         .filter(|s| !s.is_empty())
         .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()))
         .unwrap_or_else(|| "CEC gateway".into());
-    let port = device.trim_start_matches(|c: char| !c.is_ascii_digit()).parse::<u32>().map(|n| n + 1).unwrap_or(1);
-    format!("{} HDMI {port}", shorten_model(&model))
+    format!("{} HDMI {}", shorten_model(&model), hdmi + 1)
 }
 
 /// "Raspberry Pi 4 Model B Rev 1.4" -> "Raspberry Pi 4 Model B".
@@ -334,12 +334,12 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_fills_name_and_limits() {
+    fn sanitize_limits() {
         let mut c = Config::default();
         c.cec.device_type = "tv".into();
         c.cec.osd_name = "a very long name for a tv".into();
         c.sanitize();
-        assert!(c.name.ends_with("HDMI 1"));
+        assert!(default_name(1).ends_with("HDMI 2"));
         assert_eq!(c.cec.device_type, "playback");
         assert_eq!(c.cec.osd_name.len(), 14);
     }

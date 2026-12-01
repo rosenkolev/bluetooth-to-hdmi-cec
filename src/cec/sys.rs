@@ -121,6 +121,26 @@ pub enum AdapterEvent {
 
 pub struct Adapter(AsyncFd<std::fs::File>);
 
+/// Where adapters are looked for: the container's own devices, then the host's `/dev`
+/// mounted read-only at `/host/dev` (Docker cannot pass a device that may not exist).
+const DEV_DIRS: [&str; 2] = ["/dev", "/host/dev"];
+
+/// Every CEC adapter as (number, path), `cec0` first. Each number once.
+pub fn adapters() -> Vec<(u32, String)> {
+    let mut found: Vec<(u32, String)> = Vec::new();
+    for dir in DEV_DIRS {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let Some(n) = name.to_str().and_then(|s| s.strip_prefix("cec")?.parse().ok()) else { continue };
+            if !found.iter().any(|f| f.0 == n) {
+                found.push((n, format!("{dir}/cec{n}")));
+            }
+        }
+    }
+    found.sort_unstable();
+    found
+}
+
 fn ioctl<T>(fd: i32, request: u64, arg: *mut T) -> io::Result<()> {
     // The request type differs between libc targets (c_ulong on glibc, c_int on musl).
     if unsafe { libc::ioctl(fd, request as _, arg) } < 0 {

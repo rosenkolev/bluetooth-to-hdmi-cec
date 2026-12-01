@@ -284,13 +284,11 @@ async fn event_publisher(app: Arc<App>, client: AsyncClient) {
 
 /// What was last published: the catalog with the settings that shape HA discovery, and the
 /// discovery topics, so entities that are gone can be removed.
-struct Published {
+#[derive(Default)]
+pub struct Published {
     key: String,
     topics: HashSet<String>,
 }
-
-static PUBLISHED: std::sync::LazyLock<std::sync::Mutex<Published>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(Published { key: String::new(), topics: HashSet::new() }));
 
 /// `devices` topic and HA discovery, when the catalog, the name, the key buttons or the
 /// prefix changed (or `force`). Entities no longer offered get an empty config (removed).
@@ -301,7 +299,7 @@ async fn publish_catalog(app: &App, client: &AsyncClient, force: bool) {
     let key = format!("{text}|{}|{:?}|{}", cfg.name, cfg.ha.key_buttons, cfg.mqtt.discovery_prefix);
     let entities = discovery(app, &catalog, &cfg.mqtt.discovery_prefix, &cfg.ha.key_buttons);
     let gone: Vec<String> = {
-        let mut last = PUBLISHED.lock().unwrap();
+        let mut last = app.published.lock().unwrap();
         if !force && last.key == key {
             return;
         }

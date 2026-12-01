@@ -4,14 +4,20 @@ services:
     image: ghcr.io/rosenkolev/bluetooth-to-hdmi-cec:latest
     container_name: bluetooth-to-hdmi-cec
     restart: unless-stopped
-    # Host network: the web UI and the MQTT broker on the LAN.
-    network_mode: host
-    devices:
-      - /dev/cec0:/dev/cec0 # HDMI-CEC adapter (Raspberry Pi: cec0 is HDMI 1, cec1 is HDMI 2)
-    # Phone keys: Bluetooth keyboards appear under /dev/input. Remove both lines to turn them off.
+    # Bridge network with the web UI port published: Docker opens it in the host firewall.
+    # A broker on this host is host.docker.internal (MQTT_HOST), not localhost.
+    ports:
+      - "8781:8781"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    # HDMI-CEC adapters and phone keys. The host's /dev is mounted read-only, so every
+    # /dev/cecN is found at start (a gateway per HDMI port) and a missing one never stops the
+    # container. The CEC device number differs per kernel, hence the wide rule. Stricter:
+    # remove both, and list each adapter (devices: - /dev/cec0) and /dev/input with "c 13:* rmw".
     device_cgroup_rules:
-      - "c 13:* rmw"
+      - "c *:* rmw"
     volumes:
+      - /dev:/host/dev:ro
       - /dev/input:/dev/input:ro
       - /run/dbus:/run/dbus:ro # the host's Bluetooth service (BlueZ), for pairing
       - ./data:/data # settings, device ids, open sessions
@@ -29,9 +35,11 @@ services:
       - no-new-privileges:true
     environment:
       # GATEWAY_NAME: "Living room TV"
+      # LAN address for links shown to other apps; by default the address the web UI is opened with:
+      # ADVERTISE_IP: "192.168.1.20"
       # Host's input group (getent group input), for phones that connect after start:
       # INPUT_GID: "105"
-      # MQTT_HOST: "192.168.1.10"
+      # MQTT_HOST: "host.docker.internal"
       # MQTT_USERNAME: ""
       # MQTT_PASSWORD: ""
       RUST_LOG: info

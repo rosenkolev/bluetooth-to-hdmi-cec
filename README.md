@@ -60,8 +60,9 @@ Any board whose kernel has an HDMI-CEC driver (`ls /dev/cec*`):
 | Amlogic (ODROID, Khadas) | `meson-ao-cec` |
 | PC | Pulse-Eight USB adapter with the kernel `pulse8-cec` driver |
 
-One instance serves one adapter. For both HDMI ports of a Raspberry Pi, run two instances,
-each with its own data folder and `CEC_DEVICE`.
+Every adapter is found at start and gets its own gateway (name, devices, Home Assistant
+entities): a Raspberry Pi 5 or ROCK 5B shows HDMI 1 and HDMI 2. Turn a port off in the web
+UI to leave it alone.
 
 ## Docs
 

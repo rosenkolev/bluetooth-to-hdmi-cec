@@ -21,10 +21,39 @@ const INGRESS_PROXY: IpAddr = IpAddr::V4(Ipv4Addr::new(172, 30, 32, 2));
 
 const INDEX: &str = include_str!("../web/index.html");
 
-pub async fn run(app: Arc<App>) {
-    let port = app.cfg().http.port;
-    let router = Router::new()
+/// The HDMI ports, each with its gateway, and the one that handles pairing.
+struct Board {
+    gateways: Vec<Arc<App>>,
+    main: Arc<App>,
+}
+
+/// One web server for the board. Each port's API is under `/cec{N}/api/...`; the board's
+/// own calls (ports, pairing, the health check) are under `/api/...`.
+pub async fn run(gateways: Vec<Arc<App>>, main: Arc<App>) {
+    let port = main.cfg().http.port;
+    let mut router = Router::new()
         .route("/", get(|| async { ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], INDEX) }))
+        .route("/api/info", get(|State(b): State<Arc<Board>>| async move { Json(b.main.info()) }))
+        .route("/api/ports", get(ports))
+        .route("/api/ports/{hdmi}/enabled", post(set_enabled))
+        .route("/api/pair", post(pair))
+        .with_state(Arc::new(Board { gateways: gateways.clone(), main: main.clone() }));
+    for app in gateways {
+        router = router.nest(&format!("/cec{}", app.hdmi), gateway_routes(app));
+    }
+    let router = router.layer(axum::middleware::from_fn_with_state(main, guard));
+    let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
+        Ok(l) => l,
+        Err(e) => return log::error!("web UI cannot bind port {port}: {e}"),
+    };
+    log::info!("web UI on http://0.0.0.0:{port}");
+    if let Err(e) = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await {
+        log::error!("web server: {e}");
+    }
+}
+
+fn gateway_routes(app: Arc<App>) -> Router {
+    Router::new()
         .route("/api/info", get(|State(app): State<Arc<App>>| async move { Json(app.info()) }))
         .route(
             "/api/devices",
@@ -36,18 +65,43 @@ pub async fn run(app: Arc<App>) {
         .route("/api/devices/{id}/forget", post(forget))
         .route("/api/devices/{id}/name", post(rename))
         .route("/api/config", get(get_config).put(put_config))
-        .route("/api/pair", post(pair))
         .route("/api/raw", post(raw))
-        .layer(axum::middleware::from_fn_with_state(app.clone(), guard))
-        .with_state(app);
-    let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
-        Ok(l) => l,
-        Err(e) => return log::error!("web UI cannot bind port {port}: {e}"),
+        .with_state(app)
+}
+
+async fn ports(State(board): State<Arc<Board>>) -> Json<serde_json::Value> {
+    let ports: Vec<_> = board
+        .gateways
+        .iter()
+        .map(|app| {
+            let cfg = app.cfg();
+            json!({
+                "id": format!("cec{}", app.hdmi),
+                "hdmi": app.hdmi + 1,
+                "device": app.device,
+                "name": cfg.name,
+                "enabled": cfg.cec.enabled,
+                "up": app.bus.is_up(),
+            })
+        })
+        .collect();
+    let pairing = board.main.pairing_until.load(std::sync::atomic::Ordering::Relaxed);
+    Json(json!({ "ports": ports, "pairing_secs_left": pairing.saturating_sub(crate::app::now()) }))
+}
+
+#[derive(Deserialize)]
+struct EnabledReq {
+    enabled: bool,
+}
+
+/// Turn an HDMI port on or off. Takes effect after a restart.
+async fn set_enabled(State(board): State<Arc<Board>>, Path(hdmi): Path<u32>, Json(req): Json<EnabledReq>) -> Response {
+    let Some(app) = board.gateways.iter().find(|a| a.hdmi + 1 == hdmi) else {
+        return StatusCode::NOT_FOUND.into_response();
     };
-    log::info!("web UI on http://0.0.0.0:{port}");
-    if let Err(e) = axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await {
-        log::error!("web server: {e}");
-    }
+    app.cfg.write().unwrap().cec.enabled = req.enabled;
+    app.save_config();
+    Json(json!({ "ok": true, "restart_needed": true })).into_response()
 }
 
 async fn guard(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
@@ -87,6 +141,9 @@ fn check(
         return Ok(());
     }
     let host = text("host").map(host_name).unwrap_or_default();
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        crate::net::seen(ip);
+    }
     let known_host = host.parse::<IpAddr>().is_ok()
         || host.eq_ignore_ascii_case("localhost")
         || host.to_ascii_lowercase().ends_with(".local")
@@ -94,8 +151,8 @@ fn check(
     if !known_host {
         return Err((StatusCode::FORBIDDEN, "unknown host name: add it to http.allowed_hosts"));
     }
-    let health_check = r.method == Method::GET && r.path == "/api/info";
-    if !token.is_empty() && r.path.starts_with("/api/") && !health_check {
+    let health_check = r.method == Method::GET && r.path.ends_with("/api/info");
+    if !token.is_empty() && r.path.contains("/api/") && !health_check {
         let bearer = text("authorization") == Some(&format!("Bearer {token}"));
         let query = r.query.into_iter().flat_map(|q| q.split('&')).any(|p| p.strip_prefix("token=") == Some(token));
         if !bearer && !query {
@@ -188,6 +245,10 @@ async fn get_config(State(app): State<Arc<App>>) -> Json<Config> {
 async fn put_config(State(app): State<Arc<App>>, Json(mut new): Json<Config>) -> Response {
     new.sanitize();
     let old = app.cfg();
+    if new.name.trim().is_empty() {
+        new.name = old.name.clone();
+    }
+    new.unreadable = old.unreadable;
     if new.mqtt.password == "********" {
         // The stored password goes only to the broker it was entered for.
         let same_broker =
@@ -214,8 +275,8 @@ async fn put_config(State(app): State<Arc<App>>, Json(mut new): Json<Config>) ->
     Json(json!({ "ok": true, "restart_needed": restart_needed })).into_response()
 }
 
-async fn pair(State(app): State<Arc<App>>) -> StatusCode {
-    app.pair_request.notify_one();
+async fn pair(State(board): State<Arc<Board>>) -> StatusCode {
+    board.main.pair_request.notify_one();
     StatusCode::NO_CONTENT
 }
 
@@ -252,6 +313,8 @@ mod tests {
         assert_eq!(run(Method::GET, "/api/state", None, &ip_host, lan, "s3cret"), Err(StatusCode::UNAUTHORIZED));
         assert!(run(Method::GET, "/api/events", Some("token=s3cret"), &ip_host, lan, "s3cret").is_ok());
         assert!(run(Method::GET, "/api/info", None, &ip_host, lan, "s3cret").is_ok());
+        assert!(run(Method::GET, "/cec1/api/info", None, &ip_host, lan, "s3cret").is_ok());
+        assert_eq!(run(Method::GET, "/cec1/api/state", None, &ip_host, lan, "s3cret"), Err(StatusCode::UNAUTHORIZED));
         let bearer = headers(&[("host", "pi.local"), ("authorization", "Bearer s3cret")]);
         assert!(run(Method::POST, "/api/cmd", None, &bearer, lan, "s3cret").is_ok());
         // A forged ingress header does not help; the ingress proxy's address does.

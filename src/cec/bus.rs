@@ -193,7 +193,7 @@ pub async fn run(app: Arc<App>) {
     tokio::spawn(poll_power(app.clone()));
     tokio::spawn(rescan(app.clone()));
     loop {
-        let device = app.cfg().cec.device;
+        let device = app.device.clone();
         match open(&app, &device) {
             Ok(adapter) => {
                 app.clear_problem("cec");
@@ -207,12 +207,8 @@ pub async fn run(app: Arc<App>) {
                 app.notify();
             }
             Err(e) => app.set_problem(
-                Problem::new("cec", Level::Error, format!("Cannot open the CEC adapter {device}"), e.to_string()).fix(
-                    &[
-                        "ls /dev/cec*   # which adapters exist?",
-                        "# Docker: add the device (devices: - /dev/cec0); Raspberry Pi: dtoverlay=vc4-kms-v3d",
-                    ],
-                ),
+                Problem::new("cec", Level::Error, format!("Cannot open the CEC adapter {device}"), e.to_string())
+                    .fix(&["# The adapter was found at start; it went away or the driver failed.", "ls -l /dev/cec*"]),
             ),
         }
         tokio::time::sleep(Duration::from_secs(10)).await;

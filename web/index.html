@@ -26,6 +26,7 @@
   .on { color: var(--ok); border-color: var(--ok); }
   .off { color: var(--muted); }
   .problem { border-left: 4px solid var(--bad); }
+  button.current { border-color: var(--accent); color: var(--accent); font-weight: 600; }
   pre { white-space: pre-wrap; margin: 6px 0 0; font-size: 13px; }
   #log { max-height: 220px; overflow: auto; font: 12px/1.4 ui-monospace, monospace; }
 </style>
@@ -34,6 +35,7 @@
 <main>
   <h1 id="name">HDMI-CEC gateway</h1>
   <div class="muted" id="sub"></div>
+  <section class="card"><h2>HDMI ports</h2><div id="ports"></div></section>
   <div id="problems"></div>
   <section class="card"><h2>Devices</h2><div id="devices">Loading...</div></section>
   <section class="card"><h2>Learn an input</h2>
@@ -47,13 +49,15 @@
     </div>
   </section>
   <section class="card"><h2>Sessions and peers</h2><div id="sessions"></div><div id="peers"></div></section>
-  <section class="card"><h2>Pairing</h2><div class="row"><button onclick="post('/api/pair')">Pair a phone</button><span id="pairing" class="muted"></span></div></section>
+  <section class="card"><h2>Pairing</h2><div class="row"><button onclick="boardPost('/api/pair')">Pair a phone</button><span id="pairing" class="muted"></span></div></section>
   <section class="card"><h2>Events</h2><div id="log"></div></section>
 </main>
 <script>
+// Board calls are under /api; each HDMI port's calls under /cecN/api (N from 0).
 const base = location.pathname.replace(/\/$/, "");
-const api = (p) => base + p;
-let snap = null;
+let port = location.hash.slice(1);
+const api = (p) => base + (p.startsWith("/api/ports") || p === "/api/pair" ? "" : "/" + port) + p;
+let snap = null, board = null, events = null;
 
 // API token (http.token): asked once, kept in this browser only.
 function token() {
@@ -76,6 +80,34 @@ async function call(path, options = {}) {
 async function post(path, body) {
   const r = await call(path, { method: "POST", body: body ? JSON.stringify(body) : undefined });
   return r.headers.get("content-type")?.includes("json") ? r.json() : null;
+}
+
+const boardPost = (path, body) => post(path, body).then(load);
+
+function pick(id) {
+  port = id;
+  history.replaceState(null, "", "#" + id);
+  document.getElementById("log").innerHTML = "";
+  if (events) events.close();
+  events = new EventSource(api("/api/events") + (token() ? "?token=" + encodeURIComponent(token()) : ""));
+  events.onmessage = (m) => {
+    document.getElementById("log").insertAdjacentHTML("afterbegin", `<div>${new Date().toLocaleTimeString()} ${esc(m.data)}</div>`);
+    load();
+  };
+  load();
+}
+
+async function toggle(hdmi, enabled) {
+  const r = await post(`/api/ports/${hdmi}/enabled`, { enabled: !enabled });
+  if (r?.restart_needed) alert(`HDMI ${hdmi} is ${enabled ? "off" : "on"} after the app restarts.`);
+  load();
+}
+
+function portRow(p) {
+  const state = !p.enabled ? `<span class="badge off">off</span>` : `<span class="badge ${p.up ? "on" : "off"}">${p.up ? "connected" : "not open"}</span>`;
+  return `<div class="row dev"><button class="${p.id === port ? "current" : ""}" onclick="pick('${p.id}')">HDMI ${p.hdmi}</button>
+    <span>${esc(p.name)}</span><span class="muted">${esc(p.device)}</span>${state}
+    <button onclick="toggle(${p.hdmi}, ${p.enabled})">${p.enabled ? "Turn off" : "Turn on"}</button></div>`;
 }
 
 function apply(device, fields) {
@@ -110,6 +142,12 @@ function deviceRow(d, st) {
 }
 
 async function load() {
+  board = await (await call("/api/ports")).json();
+  document.getElementById("ports").innerHTML = board.ports.map(portRow).join("");
+  document.getElementById("pairing").textContent = board.pairing_secs_left ? `open for ${board.pairing_secs_left}s` : "";
+  if (!board.ports.some((p) => p.id === port)) {
+    return pick((board.ports.find((p) => p.enabled) || board.ports[0]).id);
+  }
   snap = await (await call("/api/state")).json();
   document.getElementById("name").textContent = snap.info.name;
   document.getElementById("sub").textContent = `${snap.info.node} - version ${snap.info.version} - HDMI address ${snap.state.bus.physical_address || "none"}`;
@@ -121,7 +159,6 @@ async function load() {
     : `<div class="muted">No open sessions.</div>`;
   document.getElementById("peers").innerHTML = snap.peers.map((p) =>
     `<div>${esc(p.info.name)} <span class="muted">${esc(p.info.app)}</span> <span class="badge ${p.online ? "on" : "off"}">${p.online ? "online" : "offline"}</span></div>`).join("");
-  document.getElementById("pairing").textContent = snap.pairing_secs_left ? `open for ${snap.pairing_secs_left}s` : "";
 }
 
 function learn(analog) {
@@ -144,13 +181,7 @@ function forget(id) {
 }
 
 document.getElementById("inputNo").innerHTML = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `<option>${n}</option>`).join("");
-const events = new EventSource(api("/api/events") + (token() ? "?token=" + encodeURIComponent(token()) : ""));
-events.onmessage = (m) => {
-  const log = document.getElementById("log");
-  log.insertAdjacentHTML("afterbegin", `<div>${new Date().toLocaleTimeString()} ${esc(m.data)}</div>`);
-  load();
-};
-load();
+if (port) pick(port); else load();
 setInterval(load, 10000);
 </script>
 </body>

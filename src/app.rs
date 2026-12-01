@@ -47,7 +47,12 @@ pub struct Peer {
     pub online: bool,
 }
 
+/// One gateway per HDMI port: its own CEC adapter, catalog, sessions, MQTT entities and data folder.
 pub struct App {
+    /// The port: `/dev/cec{hdmi}` is HDMI `hdmi + 1`.
+    pub hdmi: u32,
+    /// The CEC adapter, e.g. /dev/cec0.
+    pub device: String,
     pub data_dir: PathBuf,
     pub node: String,
     pub base: String,
@@ -68,11 +73,13 @@ pub struct App {
     save_requested: Notify,
     /// Publishes to MQTT from outside the MQTT task (pairing through the speaker).
     pub mqtt: Mutex<Option<rumqttc::AsyncClient>>,
+    pub published: Mutex<crate::mqtt::Published>,
 }
 
 impl App {
-    pub fn new(data_dir: PathBuf, cfg: Config) -> Arc<App> {
-        let uid = std::env::var("GATEWAY_ID").ok().filter(|s| s.len() >= 8).unwrap_or_else(|| load_uid(&data_dir));
+    pub fn new(hdmi: u32, device: String, data_dir: PathBuf, cfg: Config) -> Arc<App> {
+        let fixed_id = std::env::var("GATEWAY_ID").ok().filter(|s| s.len() >= 8 && hdmi == 0);
+        let uid = fixed_id.unwrap_or_else(|| load_uid(&data_dir));
         let node: String = format!("bt2cec_{}", &uid[..8])
             .to_lowercase()
             .chars()
@@ -99,6 +106,9 @@ impl App {
             pair_request: Notify::new(),
             save_requested: Notify::new(),
             mqtt: Mutex::new(None),
+            published: Mutex::default(),
+            hdmi,
+            device,
             data_dir,
         })
     }
@@ -182,7 +192,7 @@ impl App {
             name: cfg.name,
             version: crate::VERSION.into(),
             peer_api: peerlink::PEER_API,
-            url: format!("http://{ip}:{}", cfg.http.port),
+            url: format!("http://{ip}:{}/#cec{}", cfg.http.port, self.hdmi),
         }
     }
 

@@ -55,7 +55,7 @@ All three must work, not just one:
 
 Two separate services, each in its own container, sharing the host's BlueZ over D-Bus (section 15 explains why not one app). Same stack and style as bluetooth-to-speaker: one Rust binary, tokio current-thread runtime, axum web UI with one embedded `index.html`, rumqttc, zbus, `config.json` plus environment overrides, drop to uid 1000, Alpine image, HA app, CasaOS entry in `app-store`.
 
-One gateway instance serves one CEC adapter. A board with two adapters (Raspberry Pi 4 and 5 have `cec0` and `cec1`) runs two instances, each with its own `/data` and therefore its own id.
+One gateway serves one CEC adapter. At start the app finds every adapter and runs one gateway per HDMI port in the same process (Raspberry Pi 4 and 5 have `cec0` and `cec1`), each with its own data folder (`/data` for `cec0`, `/data/cecN` for the others) and therefore its own id. A port can be turned off (`cec.enabled`); it is still shown. No adapter at all: the app stops with a message.
 
 ## 3. Gateway protocol (MQTT)
 
@@ -620,7 +620,7 @@ Same CSRF rule as the speaker, optional `http.token` (3.8). Port 8781.
 
 ## 13. Packaging
 
-- **Docker:** `network_mode: host`, `/run/dbus` read-only, `devices: /dev/cec0`. With HID on: `/dev/input` bind mount and `device_cgroup_rules: ["c 13:* rmw"]` so new input nodes are usable. Same `cap_drop: ALL` and read-only root as the speaker. `CAP_NET_ADMIN` only when `cec.monitor_all` is on.
+- **Docker:** bridge network with port 8781 published (Docker opens it in the host firewall; nothing here needs the host network: MQTT is outbound, BlueZ is a socket), `host.docker.internal` for a broker on the host, `/run/dbus` read-only, the host's `/dev` read-only at `/host/dev` with `device_cgroup_rules: ["c *:* rmw"]` (the CEC major number is dynamic, and a listed device that does not exist stops the container from starting), and `/dev/input` for HID. Same `cap_drop: ALL` and read-only root as the speaker. `CAP_NET_ADMIN` only when `cec.monitor_all` is on.
 - **HA app:** `host_network`, `host_dbus`, `input: true`, `devices: [/dev/cec0, /dev/cec1]` (check how the Supervisor treats a listed device that does not exist), `ingress`, `services: [mqtt:want]`.
 - **Images:** amd64 and arm64.
 - **app-store:** `Apps/bluetooth-to-hdmi-cec/` with compose and `x-casaos` metadata, entry in `apps.json`.

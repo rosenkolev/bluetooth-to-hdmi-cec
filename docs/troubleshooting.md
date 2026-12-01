@@ -3,13 +3,15 @@
 The web UI lists setup problems with the command that fixes them. Start with
 `RUST_LOG=debug`: it logs every CEC frame.
 
-## Cannot open the CEC adapter
+## No HDMI-CEC adapter found, or a port is missing
 
 - `ls /dev/cec*` on the host. Nothing there: the kernel has no CEC driver for this port.
   Raspberry Pi: use the KMS driver (`dtoverlay=vc4-kms-v3d` in `config.txt`).
-- Docker: pass the device (`devices: - /dev/cec0:/dev/cec0`).
-- Home Assistant OS: the app lists `/dev/cec0` and `/dev/cec1`; restart the app after
-  plugging in a USB adapter.
+- Docker: mount the host's `/dev` read-only at `/host/dev` with
+  `device_cgroup_rules: ["c *:* rmw"]` (as in `deploy/compose.yaml`), or pass each adapter
+  (`devices: - /dev/cec0:/dev/cec0`).
+- Adapters are found at start: restart the app after plugging in a USB adapter.
+- Home Assistant OS: the app lists `/dev/cec0` and `/dev/cec1`.
 
 ## No devices appear
 

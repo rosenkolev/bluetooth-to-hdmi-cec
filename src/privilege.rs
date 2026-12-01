@@ -9,7 +9,7 @@ use std::path::Path;
 const CAP_NET_ADMIN: u32 = 12;
 
 /// Drop root if it is safe. Must run before any thread starts. Returns why it stayed root.
-pub fn drop_root(data_dir: &Path, http_port: u16, cec_device: &str) -> Option<String> {
+pub fn drop_root(data_dir: &Path, http_port: u16, adapters: &[String]) -> Option<String> {
     if unsafe { libc::geteuid() } != 0 {
         return None;
     }
@@ -25,7 +25,7 @@ pub fn drop_root(data_dir: &Path, http_port: u16, cec_device: &str) -> Option<St
     let gid = env("PGID").or(owner.map(|o| o.1)).unwrap_or(uid);
 
     // Groups of the devices, so the user can still open them.
-    let mut nodes = vec![cec_device.to_string()];
+    let mut nodes = adapters.to_vec();
     nodes.extend(
         std::fs::read_dir("/dev/input").into_iter().flatten().flatten().map(|e| e.path().display().to_string()),
     );
@@ -39,7 +39,7 @@ pub fn drop_root(data_dir: &Path, http_port: u16, cec_device: &str) -> Option<St
         }
         let bits =
             if groups.contains(&meta.gid()) { meta.permissions().mode() >> 3 } else { meta.permissions().mode() };
-        if node == cec_device && bits & 0o6 != 0o6 {
+        if adapters.contains(node) && bits & 0o6 != 0o6 {
             return Some(format!("{node} is only usable by root"));
         }
     }
