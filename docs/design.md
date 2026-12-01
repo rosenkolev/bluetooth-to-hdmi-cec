@@ -605,23 +605,27 @@ Pairing uses "Just Works" (no PIN), as in the speaker. The pairing window is the
 
 ## 12. HTTP API (gateway)
 
-For the web UI and local tools. Commands use the same JSON as MQTT.
+For the web UI and local tools. Commands use the same JSON as MQTT. One server for the board; each HDMI port's routes are under `/cec{N}` (`/dev/cec{N}`, HDMI N+1).
 
 | Method | Route | Purpose |
 | --- | --- | --- |
-| GET | `/api/info`, `/api/devices`, `/api/state` | Same content as the MQTT topics |
-| GET | `/api/events` | SSE stream of events |
-| POST | `/api/cmd` | Any command (`apply`, sessions, `learn_input`, `rescan`); answers with the reply |
-| POST | `/api/devices/{id}/forget` | Forget a device (section 4) |
-| GET, PUT | `/api/config` | Config (passwords masked) |
-| POST | `/api/pair` | Open the pairing window (or ask bluetooth-to-speaker to) |
+| GET | `/api/info` | The first port's announcement; the health check |
+| GET | `/api/ports` | Every HDMI port found at start, on or off, and the pairing window |
+| POST | `/api/ports/cec{N}/enabled` | Turn a port on or off (after a restart) |
+| GET, PUT | `/api/config` | Board settings: `http`, `mqtt`, `bluetooth`, `hid` (passwords masked) |
+| POST | `/api/pair` | Open the pairing window (or ask bluetooth-to-speaker on this host to) |
+| GET | `/cec{N}/api/info`, `/cec{N}/api/devices`, `/cec{N}/api/state` | Same content as the MQTT topics |
+| GET | `/cec{N}/api/events` | SSE stream of events |
+| POST | `/cec{N}/api/cmd` | Any command (`apply`, sessions, `learn_input`, `rescan`); answers with the reply |
+| POST | `/cec{N}/api/devices/{id}/forget`, `/cec{N}/api/devices/{id}/name` | Forget or rename a device (section 4) |
+| GET, PUT | `/cec{N}/api/config` | Port settings: `name`, `cec`, `ha`, `quirks` |
 
 Same CSRF rule as the speaker, optional `http.token` (3.8). Port 8781.
 
 ## 13. Packaging
 
-- **Docker:** bridge network with port 8781 published (Docker opens it in the host firewall; nothing here needs the host network: MQTT is outbound, BlueZ is a socket), `host.docker.internal` for a broker on the host, `/run/dbus` read-only, the host's `/dev` read-only at `/host/dev` with `device_cgroup_rules: ["c *:* rmw"]` (the CEC major number is dynamic, and a listed device that does not exist stops the container from starting), and `/dev/input` for HID. Same `cap_drop: ALL` and read-only root as the speaker. `CAP_NET_ADMIN` only when `cec.monitor_all` is on.
-- **HA app:** `host_network`, `host_dbus`, `input: true`, `devices: [/dev/cec0, /dev/cec1]` (check how the Supervisor treats a listed device that does not exist), `ingress`, `services: [mqtt:want]`.
+- **Docker:** bridge network with port 8781 published (Docker opens it in the host firewall; nothing here needs the host network: MQTT is outbound, BlueZ is a socket), `host.docker.internal` for a broker on the host, `/run/dbus` read-only, the host's `/dev` read-only at `/host/dev` with `device_cgroup_rules: ["c *:* rw"]` (the CEC major number is dynamic, and a listed device that does not exist stops the container from starting; the rule lets the container open any host character device its user may open, so the app drops root before anything else and keeps only the groups of the CEC adapters and input devices), and `/dev/input` for HID. Same `cap_drop: ALL` and read-only root as the speaker. `CAP_NET_ADMIN` only when `cec.monitor_all` is on.
+- **HA app:** `host_network`, `host_dbus`, `devices: [/dev/cec0, /dev/cec1]`, `ingress`, `services: [mqtt:want]`. The Supervisor gives apps no input devices, so no phone keys there.
 - **Images:** amd64 and arm64.
 - **app-store:** `Apps/bluetooth-to-hdmi-cec/` with compose and `x-casaos` metadata, entry in `apps.json`.
 - **CI:** copied from the speaker (fmt, clippy, test, cargo-deny, hadolint, markdownlint, cspell, Docker multi-arch, release drafter, security-only Dependabot).

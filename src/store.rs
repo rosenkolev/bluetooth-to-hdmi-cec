@@ -27,16 +27,22 @@ pub fn load<T: DeserializeOwned>(path: &Path) -> std::io::Result<Option<T>> {
 
 /// Write a temporary file, flush it to disk, then rename it: a power cut leaves either the
 /// old or the new file, never an empty one. Owner-only, the config holds passwords.
-pub fn save<T: Serialize>(path: &Path, value: &T) {
+pub fn save<T: Serialize>(path: &Path, value: &T) -> bool {
     match serde_json::to_string_pretty(value) {
         Ok(text) => write_text(path, &text),
-        Err(e) => log::warn!("cannot save {}: {e}", path.display()),
+        Err(e) => {
+            log::warn!("cannot save {}: {e}", path.display());
+            false
+        }
     }
 }
 
-/// Blocking file I/O: callers on the runtime thread go through `App::request_save`.
-pub fn write_text(path: &Path, text: &str) {
-    let tmp = path.with_extension("json.tmp");
+/// Blocking file I/O: callers on the runtime thread use `spawn_blocking`. Each write has its
+/// own temporary file, so two writers of one file never mix their contents.
+pub fn write_text(path: &Path, text: &str) -> bool {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp{n}"));
     let res = (|| -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
         f.write_all(text.as_bytes())?;
@@ -47,7 +53,9 @@ pub fn write_text(path: &Path, text: &str) {
         }
         Ok(())
     })();
-    if let Err(e) = res {
+    if let Err(e) = &res {
         log::warn!("cannot save {}: {e}", path.display());
+        let _ = std::fs::remove_file(&tmp);
     }
+    res.is_ok()
 }

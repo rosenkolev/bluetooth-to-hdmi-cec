@@ -91,6 +91,7 @@ pub const PRIM_DEV_AUDIOSYSTEM: u8 = 5;
 pub const CEC_VERSION_1_4: u8 = 5;
 pub const VENDOR_ID_NONE: u32 = 0xffff_ffff;
 pub const LOG_ADDR_INVALID: u8 = 0xff;
+pub const LOG_ADDRS_FL_ALLOW_UNREG_FALLBACK: u32 = 1 << 0;
 pub const PHYS_ADDR_INVALID: u16 = 0xffff;
 
 const EVENT_STATE_CHANGE: u32 = 1;
@@ -125,20 +126,44 @@ pub struct Adapter(AsyncFd<std::fs::File>);
 /// mounted read-only at `/host/dev` (Docker cannot pass a device that may not exist).
 const DEV_DIRS: [&str; 2] = ["/dev", "/host/dev"];
 
-/// Every CEC adapter as (number, path), `cec0` first. Each number once.
-pub fn adapters() -> Vec<(u32, String)> {
-    let mut found: Vec<(u32, String)> = Vec::new();
+/// A CEC adapter found at start.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Found {
+    /// `/dev/cec{number}`: HDMI `number + 1`.
+    pub number: u32,
+    pub path: String,
+    /// Stable name of the hardware port, e.g. "fef00700.hdmi" or "1-1.2:1.0": the kernel may
+    /// number adapters differently after a reboot, this name stays. Used as the data folder.
+    pub key: String,
+}
+
+/// Every CEC adapter, `cec0` first. Each number once.
+pub fn adapters() -> Vec<Found> {
+    let mut found: Vec<Found> = Vec::new();
     for dir in DEV_DIRS {
         for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let name = entry.file_name();
             let Some(n) = name.to_str().and_then(|s| s.strip_prefix("cec")?.parse().ok()) else { continue };
-            if !found.iter().any(|f| f.0 == n) {
-                found.push((n, format!("{dir}/cec{n}")));
+            if !found.iter().any(|f| f.number == n) {
+                found.push(Found { number: n, path: format!("{dir}/cec{n}"), key: port_key(n) });
             }
         }
     }
     found.sort_unstable();
     found
+}
+
+/// The hardware device behind `/dev/cec{n}` from sysfs, as a safe folder name.
+fn port_key(n: u32) -> String {
+    let device = std::fs::canonicalize(format!("/sys/class/cec/cec{n}/device")).ok();
+    let name = device.as_ref().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or_default();
+    let key: String =
+        name.chars().map(|c| if c.is_ascii_alphanumeric() || ".-_".contains(c) { c } else { '_' }).collect();
+    if key.is_empty() || key.starts_with('.') {
+        format!("cec{n}")
+    } else {
+        key
+    }
 }
 
 fn ioctl<T>(fd: i32, request: u64, arg: *mut T) -> io::Result<()> {
@@ -199,6 +224,8 @@ impl Adapter {
         let mut la: LogAddrs = unsafe { std::mem::zeroed() };
         la.cec_version = CEC_VERSION_1_4;
         la.vendor_id = VENDOR_ID_NONE;
+        // Every address of the type taken (a busy bus): use 15 instead of none at all.
+        la.flags = LOG_ADDRS_FL_ALLOW_UNREG_FALLBACK;
         la.num_log_addrs = types.len() as u8;
         for (i, (addr_type, prim)) in types.iter().enumerate() {
             la.log_addr_type[i] = *addr_type;
@@ -251,6 +278,11 @@ impl Adapter {
 
 impl LogAddrs {
     /// Claimed logical addresses.
+    /// The address of the first (main) type, when claimed.
+    pub fn primary(&self) -> Option<u8> {
+        Some(self.log_addr[0]).filter(|&a| self.num_log_addrs > 0 && a != LOG_ADDR_INVALID)
+    }
+
     pub fn claimed(&self) -> Vec<u8> {
         self.log_addr[..(self.num_log_addrs as usize).min(4)]
             .iter()

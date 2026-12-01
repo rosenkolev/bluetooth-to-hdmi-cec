@@ -38,10 +38,11 @@ pub struct Live {
     pub muted: Option<bool>,
     pub system_audio: Option<bool>,
     pub audio_input: Option<String>,
-    /// Power report waiting for more matching reports (quirk `power_debounce`).
-    pub power_votes: Option<(String, u8)>,
-    /// Key held down: repeats of it are not new presses.
-    pub held_key: Option<u8>,
+    /// Power report waiting for more matching reports (quirk `power_debounce`), and when the
+    /// first of them came.
+    pub power_votes: Option<(String, u8, Instant)>,
+    /// Key held down and when it was last seen: repeats of it are not new presses.
+    pub held_key: Option<(u8, Instant)>,
     /// Increases with every volume level command: older step loops stop.
     pub volume_generation: u64,
 }
@@ -86,6 +87,8 @@ pub struct Model {
     pub learned: Learned,
     pub own_phys: u16,
     pub own_las: Vec<u8>,
+    /// The board's main address (its playback, recorder or tuner type), when claimed.
+    pub own_la: Option<u8>,
     /// Physical address of the active source, when known.
     pub source: Option<u16>,
     pub board_active: bool,
@@ -94,6 +97,8 @@ pub struct Model {
     pub(crate) expects: Vec<Expect>,
     /// Structural change since the last catalog publish.
     pub catalog_dirty: bool,
+    /// Logical addresses whose device changed: the bus probes them again.
+    pub reprobe: Vec<u8>,
 }
 
 /// Identity found by probing a logical address. `osd_name` is `None` when the device did
@@ -107,6 +112,13 @@ pub struct Found {
 
 /// Fingerprints of devices that did not tell their name start with this.
 const UNNAMED: &str = "?";
+/// Vendor part of a fingerprint when the device did not answer Give Device Vendor ID.
+const NO_VENDOR: &str = "FFFFFF";
+/// A press repeats every 200-500 ms while held; without a repeat or a release for this
+/// long, the key is up (CEC spec: 550 ms).
+const KEY_HOLD: Duration = Duration::from_millis(550);
+/// Matching power reports count only within this time (quirk `power_debounce`).
+const VOTE_WINDOW: Duration = Duration::from_secs(10);
 
 impl Model {
     pub fn load(path: &std::path::Path) -> Model {
@@ -138,7 +150,10 @@ impl Model {
     pub fn bind(&mut self, f: Found) -> String {
         let kind = kind_of(f.la).to_string();
         let fingerprint = match &f.osd_name {
-            Some(name) => format!("{:06X}|{name}|{kind}", f.vendor.unwrap_or(0xffffff)),
+            Some(name) => match f.vendor {
+                Some(v) => format!("{v:06X}|{name}|{kind}"),
+                None => format!("{NO_VENDOR}|{name}|{kind}"),
+            },
             None => format!("{UNNAMED}|{kind}|{:04x}", f.phys.unwrap_or(PHYS_INVALID)),
         };
         let id = match f.la {
@@ -156,13 +171,17 @@ impl Model {
             self.catalog_dirty = true;
             Dev { id: id.clone(), kind: kind.clone(), caps: baseline(&kind), ..Default::default() }
         });
-        // A device that did not tell its name keeps the name and fingerprint it had.
+        // A device that did not tell its name keeps the name and fingerprint it had; one that
+        // did not tell its vendor (slow after a power cut) keeps the vendor it had.
         if let Some(name) = f.osd_name {
-            if dev.osd_name != name || dev.vendor != f.vendor || dev.fingerprint != fingerprint {
+            let keep_vendor = f.vendor.is_none() && dev.vendor.is_some();
+            let fingerprint = if keep_vendor { dev.fingerprint.clone() } else { fingerprint };
+            let vendor = f.vendor.or(dev.vendor);
+            if dev.osd_name != name || dev.vendor != vendor || dev.fingerprint != fingerprint {
                 self.catalog_dirty = true;
             }
             dev.osd_name = name;
-            dev.vendor = f.vendor;
+            dev.vendor = vendor;
             dev.fingerprint = fingerprint;
         } else if dev.fingerprint.is_empty() {
             dev.osd_name = kind.replace('_', " ");
@@ -175,17 +194,32 @@ impl Model {
         id
     }
 
-    /// A device with this fingerprint that is not answering at another address. A device
-    /// that once did not tell its name matches by kind and physical address.
+    /// A device with this fingerprint that is not answering at another address. When either
+    /// side has no vendor, name and kind are enough. A device that once did not tell its name
+    /// matches by kind and physical address (an unknown address matches any).
     fn find_by_fingerprint(&self, fp: &str, kind: &str, la: u8, phys: Option<u16>) -> Option<String> {
         let free = |d: &&Dev| d.live.la.is_none() || d.live.la == Some(la) || !d.live.online;
-        let exact: Vec<&Dev> = self.devices.values().filter(|d| d.fingerprint == fp).filter(free).collect();
-        let by_place = || {
-            self.devices.values().filter(free).find(|d| {
-                d.kind == kind && d.phys == phys && (fp.starts_with(UNNAMED) || d.fingerprint.starts_with(UNNAMED))
-            })
+        let same_name = |a: &str, b: &str| match (a.split_once('|'), b.split_once('|')) {
+            (Some((va, ra)), Some((vb, rb))) => ra == rb && (va == vb || va == NO_VENDOR || vb == NO_VENDOR),
+            _ => false,
         };
-        exact.iter().find(|d| d.phys == phys).or(exact.first()).copied().or_else(by_place).map(|d| d.id.clone())
+        let named = !fp.starts_with(UNNAMED);
+        let exact: Vec<&Dev> = self
+            .devices
+            .values()
+            .filter(|d| d.fingerprint == fp || (named && same_name(&d.fingerprint, fp)))
+            .filter(free)
+            .collect();
+        let place = |d: &Dev| d.phys == phys || d.phys.is_none() || phys.is_none();
+        let by_place = || {
+            self.devices
+                .values()
+                .filter(free)
+                .find(|d| d.kind == kind && place(d) && (fp.starts_with(UNNAMED) || d.fingerprint.starts_with(UNNAMED)))
+        };
+        let best =
+            exact.iter().find(|d| d.fingerprint == fp && d.phys == phys).or(exact.iter().find(|d| d.phys == phys));
+        best.or(exact.first()).copied().or_else(by_place).map(|d| d.id.clone())
     }
 
     fn new_id(&self, kind: &str, fp: &str) -> String {
@@ -197,15 +231,16 @@ impl Model {
             .unwrap()
     }
 
-    /// A poll to this address was acknowledged. `None`: no device is bound to it yet.
+    /// A poll to this address was acknowledged. `None`: probe it, because no device is bound
+    /// to it, or its device was offline (after a power-up another device may hold the address).
     pub fn seen(&mut self, la: u8) -> Option<Option<Event>> {
         let dev = self.devices.values_mut().find(|d| d.live.la == Some(la))?;
         dev.live.misses = 0;
         if dev.live.online {
             return Some(None);
         }
-        dev.live.online = true;
-        Some(Some(event(&dev.id, "online", json!(true), "cec")))
+        dev.live.la = None;
+        None
     }
 
     /// A poll to this address was not acknowledged.
@@ -331,10 +366,20 @@ impl Model {
                 _ => Vec::new(),
             },
             REPORT_PHYSICAL_ADDR => {
-                if let (Some(id), Some(phys)) = (from_id, phys_param(p)) {
-                    let dev = self.devices.get_mut(&id).unwrap();
-                    self.catalog_dirty |= dev.phys != Some(phys);
-                    dev.phys = Some(phys);
+                let Some(phys) = phys_param(p) else { return Vec::new() };
+                let Some(dev) = from_id.and_then(|id| self.devices.get_mut(&id)) else { return Vec::new() };
+                match dev.phys {
+                    None => {
+                        dev.phys = Some(phys);
+                        self.catalog_dirty = true;
+                    }
+                    // Another device took this logical address: find out who it is.
+                    Some(old) if old != phys => {
+                        dev.live.la = None;
+                        dev.live.online = false;
+                        self.reprobe.push(from);
+                    }
+                    Some(_) => {}
                 }
                 Vec::new()
             }
@@ -351,9 +396,15 @@ impl Model {
         }
     }
 
-    /// The virtual audio system exists only while the board holds logical address 5.
+    /// The virtual audio system answers only while the board holds logical address 5. It
+    /// stays in the catalog either way (offline meanwhile), so Home Assistant keeps it.
     pub fn has_board_audio(&self) -> bool {
         self.devices.contains_key(BOARD_AUDIO) && self.own_las.contains(&LA_AUDIO_SYSTEM)
+    }
+
+    /// The board's physical address: the current one, else the last known (TV off).
+    fn board_phys(&self) -> Option<u16> {
+        Some(self.own_phys).filter(|&p| p != PHYS_INVALID).or(self.learned.last_phys)
     }
 
     fn set_power(&mut self, id: &str, value: &str, needed: u8) -> Vec<Event> {
@@ -362,12 +413,12 @@ impl Model {
             dev.live.power_votes = None;
             return Vec::new();
         }
-        let votes = match &dev.live.power_votes {
-            Some((v, n)) if v == value => n + 1,
-            _ => 1,
+        let (votes, since) = match &dev.live.power_votes {
+            Some((v, n, at)) if v == value && at.elapsed() < VOTE_WINDOW => (n + 1, *at),
+            _ => (1, Instant::now()),
         };
         if votes < needed {
-            dev.live.power_votes = Some((value.into(), votes));
+            dev.live.power_votes = Some((value.into(), votes, since));
             return Vec::new();
         }
         dev.live.power_votes = None;
@@ -392,7 +443,7 @@ impl Model {
     pub fn source_id(&self, phys: u16) -> String {
         match phys {
             0 => "tv".into(),
-            p if p == self.own_phys => "board".into(),
+            p if Some(p) == self.board_phys() => "board".into(),
             p => format!("hdmi:{}", phys_to_string(p)),
         }
     }
@@ -400,7 +451,7 @@ impl Model {
     pub fn source_phys(&self, id: &str) -> Option<u16> {
         match id {
             "tv" => Some(0),
-            "board" => Some(self.own_phys).filter(|&p| p != PHYS_INVALID),
+            "board" => self.board_phys(),
             other => other.strip_prefix("hdmi:").and_then(parse_phys),
         }
     }
@@ -465,10 +516,11 @@ impl Model {
     fn key_pressed(&mut self, dev_id: &str, from: u8, code: u8) -> Vec<Event> {
         let Some(name) = key_name(code) else { return Vec::new() };
         if let Some(d) = self.devices.get_mut(dev_id) {
-            if d.live.held_key == Some(code) {
+            let repeat = d.live.held_key.is_some_and(|(k, at)| k == code && at.elapsed() < KEY_HOLD);
+            d.live.held_key = Some((code, Instant::now()));
+            if repeat {
                 return Vec::new();
             }
-            d.live.held_key = Some(code);
             if d.caps.remote.as_ref().is_none_or(|c| c.confidence != Confidence::Confirmed) && from == LA_TV {
                 d.caps.remote = Some(Cap { confidence: Confidence::Confirmed });
                 self.catalog_dirty = true;
@@ -487,11 +539,12 @@ impl Model {
     /// The `devices` topic.
     pub fn catalog(&self) -> peerlink::Devices {
         let mut options = vec![Choice { id: "tv".into(), name: "TV".into() }];
-        if self.own_phys != PHYS_INVALID {
+        let board = self.board_phys();
+        if board.is_some() {
             options.push(Choice { id: "board".into(), name: "This board".into() });
         }
         for d in self.devices.values() {
-            if let Some(p) = d.phys.filter(|&p| p != 0 && p != self.own_phys && d.kind != "audio_system") {
+            if let Some(p) = d.phys.filter(|&p| p != 0 && Some(p) != board && d.kind != "audio_system") {
                 options.push(Choice { id: format!("hdmi:{}", phys_to_string(p)), name: d.name().to_string() });
             }
         }
@@ -507,7 +560,7 @@ impl Model {
             vendor: None,
             capabilities: Capabilities { source: Some(Options { options }), ..Default::default() },
         };
-        let devices = self.visible().map(|d| {
+        let devices = self.devices.values().map(|d| {
             let mut caps = d.caps.clone();
             if d.id == "audio" && !self.learned.audio_inputs.is_empty() {
                 caps.audio_input = Some(Options { options: self.learned.audio_inputs.clone() });
@@ -523,18 +576,15 @@ impl Model {
         peerlink::Devices { devices: std::iter::once(bus).chain(devices).collect() }
     }
 
-    fn visible(&self) -> impl Iterator<Item = &Dev> {
-        self.devices.values().filter(|d| d.id != BOARD_AUDIO || self.has_board_audio())
-    }
-
     /// The `state` topic.
     pub fn state(&self, online: bool) -> peerlink::State {
         let devices = self
-            .visible()
+            .devices
+            .values()
             .map(|d| {
                 let l = &d.live;
                 let state = peerlink::DeviceState {
-                    online: l.online,
+                    online: if d.id == BOARD_AUDIO { self.has_board_audio() } else { l.online },
                     power: l.power.clone(),
                     volume: l.volume,
                     muted: l.muted,
@@ -688,8 +738,26 @@ mod tests {
         m.on_message(&msg(0, 5, &[USER_CONTROL_RELEASED]), |_| 1);
         let ev = m.on_message(&msg(0, 5, &[USER_CONTROL_PRESSED, 0x41]), |_| 1);
         assert_eq!(ev[0].device.as_deref(), Some(BOARD_AUDIO));
+        // Losing address 5 (TV off) keeps the entities: offline, not removed.
         m.own_las = vec![4];
-        assert!(!m.catalog().devices.iter().any(|d| d.id == BOARD_AUDIO));
+        assert!(m.catalog().devices.iter().any(|d| d.id == BOARD_AUDIO));
+        assert!(!m.state(true).devices[BOARD_AUDIO].online);
+    }
+
+    #[test]
+    fn new_owner_of_an_address_is_probed_and_slow_vendor_keeps_the_id() {
+        let mut m = model();
+        let apple =
+            m.bind(Found { la: 4, phys: Some(0x1000), osd_name: Some("Apple TV".into()), vendor: Some(0x10fa) });
+        // Another device now answers at 4 with another physical address.
+        m.on_message(&msg(4, 15, &[REPORT_PHYSICAL_ADDR, 0x20, 0x00, 4]), |_| 1);
+        assert_eq!(m.reprobe, vec![4]);
+        assert_eq!(m.devices[&apple].phys, Some(0x1000));
+        assert_eq!(m.devices[&apple].live.la, None);
+        // After a power cut the vendor answer is late: same id, vendor kept.
+        let again = m.bind(Found { la: 8, phys: Some(0x1000), osd_name: Some("Apple TV".into()), vendor: None });
+        assert_eq!(again, apple);
+        assert_eq!(m.devices[&apple].vendor, Some(0x10fa));
     }
 
     #[test]

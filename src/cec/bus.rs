@@ -66,6 +66,10 @@ pub struct Bus {
     caps: AtomicU8,
     /// The monitor-mode reader runs once, across adapter reopens.
     monitor_started: std::sync::atomic::AtomicBool,
+    /// The addresses were logged once at info level; later changes at debug level.
+    addresses_logged: std::sync::atomic::AtomicBool,
+    /// Last rescan caused by an address change.
+    address_scan: Mutex<Option<Instant>>,
 }
 
 const CAPS_NEEDS_HPD: u8 = 1;
@@ -88,20 +92,26 @@ impl Bus {
     /// previous frame to the same destination (vendor quirk).
     pub async fn send_as(&self, from: u8, to: u8, data: &[u8], gap_ms: u64) -> Result<(), CecError> {
         let adapter = self.adapter()?;
-        let (seq, status_rx) = {
+        let (seq, status_rx) = loop {
             let mut last = self.tx_lock.lock().await;
+            // Wait for the gap without the lock: frames to other devices go meanwhile.
             if let Some(wait) = last.get(&to).and_then(|t| Duration::from_millis(gap_ms).checked_sub(t.elapsed())) {
+                drop(last);
                 tokio::time::sleep(wait).await;
+                continue;
             }
             let seq = adapter.transmit(from, to, data).map_err(|e| CecError::Io(e.to_string()))?;
             // No await between transmit and insert: the reader cannot see the result first.
             let (tx, rx) = oneshot::channel();
             self.pending.lock().unwrap().insert(seq, tx);
             last.insert(to, Instant::now());
-            (seq, rx)
+            break (seq, rx);
         };
+        // Removed however this ends: result lost (adapter reopened), or the caller gave up.
+        let _pending = OnDrop(|| {
+            self.pending.lock().unwrap().remove(&seq);
+        });
         let result = tokio::time::timeout(Duration::from_secs(3), status_rx).await;
-        self.pending.lock().unwrap().remove(&seq); // result lost (adapter reopened, messages dropped)
         match result {
             Ok(Ok(status)) if status & sys::TX_OK != 0 => Ok(()),
             Ok(Ok(status)) if status & sys::TX_NACK != 0 => Err(CecError::Nack),
@@ -124,22 +134,16 @@ impl Bus {
         let asked = data.first().copied().unwrap_or(0);
         let reply_from = (to != LA_BROADCAST).then_some(to);
         self.waiters.lock().unwrap().push(Waiter { from: reply_from, opcode: reply, asked, tx });
-        let sent = self.send_as(from, to, data, gap_ms).await;
-        let result = match sent {
-            Err(e) => {
-                drop(rx); // closes the waiter, so the clean-up below removes it
-                Err(e)
+        // Closed waiters (this one, once `rx` is dropped) go however this ends.
+        let _waiters = OnDrop(|| self.waiters.lock().unwrap().retain(|w| !w.tx.is_closed()));
+        self.send_as(from, to, data, gap_ms).await?;
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(m)) if m.opcode() == Some(FEATURE_ABORT) => {
+                Err(CecError::FeatureAbort(m.params().get(1).copied().unwrap_or(0)))
             }
-            Ok(()) => match tokio::time::timeout(timeout, rx).await {
-                Ok(Ok(m)) if m.opcode() == Some(FEATURE_ABORT) => {
-                    Err(CecError::FeatureAbort(m.params().get(1).copied().unwrap_or(0)))
-                }
-                Ok(Ok(m)) => Ok(m),
-                _ => Err(CecError::NoResponse),
-            },
-        };
-        self.waiters.lock().unwrap().retain(|w| !w.tx.is_closed());
-        result
+            Ok(Ok(m)) => Ok(m),
+            _ => Err(CecError::NoResponse),
+        }
     }
 
     /// Hand a received message to whoever waits for it. True for transmit results.
@@ -159,6 +163,15 @@ impl Bus {
             let _ = waiters.swap_remove(i).tx.send(*m);
         }
         false
+    }
+}
+
+/// Runs a closure when dropped: clean-up that also happens when a future is cancelled.
+struct OnDrop<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
     }
 }
 
@@ -277,14 +290,19 @@ fn on_receive(app: &Arc<App>, m: &Msg) {
     }
     log::debug!("CEC rx {:x?}", &m.msg[..(m.len as usize).min(16)]);
     let cfg = app.cfg();
-    let (events, answers, unknown) = {
+    let (events, answers, mut to_probe) = {
         let mut model = app.model.lock().unwrap();
         let events = model.on_message(m, |v| crate::quirks::for_vendor(v, &cfg.quirks).power_debounce);
         let answers = answers(&model, m);
         let from = m.initiator();
         let unknown = from != LA_BROADCAST && !model.own_las.contains(&from) && model.id_of(from).is_none();
-        (events, answers, unknown)
+        let mut to_probe = std::mem::take(&mut model.reprobe);
+        if unknown {
+            to_probe.push(from);
+        }
+        (events, answers, to_probe)
     };
+    to_probe.dedup();
     app.emit(events);
     for (from, to, data) in answers {
         let app = app.clone();
@@ -295,8 +313,8 @@ fn on_receive(app: &Arc<App>, m: &Msg) {
             }
         });
     }
-    if unknown {
-        tokio::spawn(probe(app.clone(), m.initiator()));
+    for la in to_probe {
+        tokio::spawn(probe(app.clone(), la));
     }
 }
 
@@ -325,12 +343,15 @@ const NO_ABORT: &[u8] = &[
 fn answers(model: &Model, m: &Msg) -> Vec<(u8, u8, Vec<u8>)> {
     let Some(op) = m.opcode() else { return Vec::new() };
     let (from, to) = (m.initiator(), m.destination());
-    let me = model.own_las.first().copied();
+    let me = model.own_la;
     let audio = model.own_las.contains(&LA_AUDIO_SYSTEM).then_some(LA_AUDIO_SYSTEM);
     let phys = model.own_phys.to_be_bytes();
     let mut out = Vec::new();
+    // The kernel never aborts for the unregistered address, nor do we.
+    let abort = |op: u8, reason: u8| (from != LA_BROADCAST).then(|| vec![FEATURE_ABORT, op, reason]);
     if to == LA_BROADCAST {
-        let la = me.unwrap_or(LA_BROADCAST);
+        // Without an address of its own the board cannot be the active source.
+        let Some(la) = me.filter(|_| model.own_phys != PHYS_INVALID) else { return out };
         match op {
             REQUEST_ACTIVE_SOURCE if model.board_active => {
                 out.push((la, LA_BROADCAST, vec![ACTIVE_SOURCE, phys[0], phys[1]]))
@@ -351,10 +372,12 @@ fn answers(model: &Model, m: &Msg) -> Vec<(u8, u8, Vec<u8>)> {
             GIVE_AUDIO_STATUS => out.push((to, from, vec![REPORT_AUDIO_STATUS, status])),
             GIVE_SYSTEM_AUDIO_MODE_STATUS => out.push((to, from, vec![SYSTEM_AUDIO_MODE_STATUS, system_audio])),
             SYSTEM_AUDIO_MODE_REQUEST => out.push((to, LA_BROADCAST, vec![SET_SYSTEM_AUDIO_MODE, system_audio])),
-            INITIATE_ARC => out.push((to, from, vec![REPORT_ARC_INITIATED])),
-            TERMINATE_ARC => out.push((to, from, vec![REPORT_ARC_TERMINATED])),
             GIVE_DEVICE_POWER_STATUS => out.push((to, from, vec![REPORT_POWER_STATUS, POWER_ON])),
-            _ if !NO_ABORT.contains(&op) => out.push((to, from, vec![FEATURE_ABORT, op, ABORT_UNRECOGNIZED])),
+            // The board has no ARC: the TV keeps its own output.
+            REQUEST_ARC_INITIATION | REQUEST_ARC_TERMINATION => {
+                out.extend(abort(op, ABORT_REFUSED).map(|d| (to, from, d)))
+            }
+            _ if !NO_ABORT.contains(&op) => out.extend(abort(op, ABORT_UNRECOGNIZED).map(|d| (to, from, d))),
             _ => {}
         }
         return out;
@@ -366,39 +389,59 @@ fn answers(model: &Model, m: &Msg) -> Vec<(u8, u8, Vec<u8>)> {
         GIVE_DEVICE_POWER_STATUS => out.push((to, from, vec![REPORT_POWER_STATUS, POWER_ON])),
         GIVE_DECK_STATUS => out.push((to, from, vec![DECK_STATUS, 0x1a])), // stop
         MENU_REQUEST => out.push((to, from, vec![MENU_STATUS, 1])),        // deactivated
-        _ if !NO_ABORT.contains(&op) => out.push((to, from, vec![FEATURE_ABORT, op, ABORT_UNRECOGNIZED])),
+        _ if !NO_ABORT.contains(&op) => out.extend(abort(op, ABORT_UNRECOGNIZED).map(|d| (to, from, d))),
         _ => {}
     }
     out
 }
 
-/// Physical and logical addresses changed (TV on or off, claim finished).
+/// Physical and logical addresses changed (TV on or off, claim finished). Some adapters see
+/// the hot-plug signal flap every few seconds: that rescans at most once a minute, logs at
+/// debug level after the first time, and reports a problem only when it lasts.
 fn update_addresses(app: &Arc<App>, adapter: &Adapter) {
     let phys = adapter.phys().unwrap_or(PHYS_INVALID);
-    let las = adapter.log_addrs().map(|l| l.claimed()).unwrap_or_default();
+    let log_addrs = adapter.log_addrs().ok();
+    let las = log_addrs.as_ref().map(|l| l.claimed()).unwrap_or_default();
+    let primary = log_addrs.as_ref().and_then(|l| l.primary());
     let cfg = app.cfg();
     let caps = app.bus.caps.load(Ordering::Relaxed);
     let (substitute, was_valid, had_las) = {
         let mut model = app.model.lock().unwrap();
         let was_valid = model.own_phys != PHYS_INVALID;
         let had_las = !model.own_las.is_empty();
-        if phys != PHYS_INVALID {
+        // The adapter reports back an address the gateway set itself: still a substitute.
+        let own_echo = model.phys_substituted && phys == model.own_phys;
+        if phys != PHYS_INVALID && !own_echo {
             model.own_phys = phys;
             model.phys_substituted = false;
             if model.learned.last_phys != Some(phys) {
                 model.learned.last_phys = Some(phys);
                 model.catalog_dirty = true;
             }
-        } else if !model.phys_substituted {
+        } else if phys == PHYS_INVALID && !model.phys_substituted {
             model.own_phys = PHYS_INVALID;
         }
         model.own_las = las.clone();
-        let wanted = parse_phys(&cfg.cec.physical_address).or(model.learned.last_phys);
-        let substitute = (phys == PHYS_INVALID && caps & CAPS_PHYS_ADDR != 0).then_some(wanted).flatten();
+        model.own_la = primary;
+        // Adapters that take a physical address from userspace: the configured one always,
+        // else the last one read while the TV is off.
+        let configured = parse_phys(&cfg.cec.physical_address);
+        let wanted = configured.filter(|&c| c != phys).or(model.learned.last_phys.filter(|_| phys == PHYS_INVALID));
+        let substitute = (caps & CAPS_PHYS_ADDR != 0 && !own_echo).then_some(wanted).flatten();
         (substitute, was_valid, had_las)
     };
-    if let Some(&la) = las.first() {
+    if let Some(la) = primary {
         app.bus.own_la.store(la, Ordering::Relaxed);
+    }
+    if primary == Some(LA_BROADCAST) {
+        app.set_problem(Problem::new(
+            "claim",
+            Level::Warning,
+            "No free logical address",
+            "Every address for this device type is taken, so the board is \"unregistered\": many devices ignore it. Set cec.device_type to another type.",
+        ));
+    } else if primary.is_some() {
+        app.clear_problem("claim");
     }
     if let Some(p) = substitute {
         match adapter.set_phys(p) {
@@ -406,34 +449,59 @@ fn update_addresses(app: &Arc<App>, adapter: &Adapter) {
                 let mut model = app.model.lock().unwrap();
                 model.own_phys = p;
                 model.phys_substituted = true;
-                log::info!("TV off: using the saved physical address {}", phys_to_string(p));
+                log::info!("using the physical address {}", phys_to_string(p));
             }
             Err(e) => log::debug!("cannot set the physical address: {e}"),
         }
     }
     let valid = app.model.lock().unwrap().own_phys != PHYS_INVALID;
     if !valid && caps & CAPS_NEEDS_HPD != 0 {
-        app.set_problem(
-            Problem::new(
-                "hpd",
-                Level::Warning,
-                "The TV is off or not connected: the board cannot send CEC",
-                "This adapter needs the HDMI hot-plug signal. Commands such as \"TV on\" fail until it is back.",
-            )
-            .fix(&[
-                "# Raspberry Pi (KMS): add to /boot/firmware/cmdline.txt: video=HDMI-A-1:D",
-                "# older firmware: hdmi_force_hotplug=1 in config.txt",
-            ]),
-        );
+        // Only if it lasts: a flapping signal must not log a problem every few seconds.
+        let app = app.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(HPD_GRACE).await;
+            if app.model.lock().unwrap().own_phys == PHYS_INVALID {
+                app.set_problem(hpd_problem());
+            }
+        });
     } else {
         app.clear_problem("hpd");
     }
-    log::info!("CEC addresses: physical {}, logical {las:?}", if valid { phys_to_string(phys) } else { "none".into() });
+    let text = format!(
+        "CEC addresses: physical {}, logical {las:?}",
+        if valid { phys_to_string(phys) } else { "none".into() }
+    );
+    if app.bus.addresses_logged.swap(true, Ordering::Relaxed) {
+        log::debug!("{text}");
+    } else {
+        log::info!("{text}");
+    }
     // The claim finishes after `claim()` returns: scan once the board has an address.
     if (valid && !was_valid) || (!las.is_empty() && !had_las) {
-        app.bus.rescan.notify_one();
+        let mut last = app.bus.address_scan.lock().unwrap();
+        if last.is_none_or(|t| t.elapsed() >= ADDRESS_RESCAN_GAP) {
+            *last = Some(Instant::now());
+            app.bus.rescan.notify_one();
+        }
     }
     app.notify();
+}
+
+const HPD_GRACE: Duration = Duration::from_secs(10);
+/// Rescans caused by address changes, at most this often.
+const ADDRESS_RESCAN_GAP: Duration = Duration::from_secs(60);
+
+fn hpd_problem() -> Problem {
+    Problem::new(
+        "hpd",
+        Level::Warning,
+        "The TV is off or not connected: the board cannot send CEC",
+        "This adapter needs the HDMI hot-plug signal. Commands such as \"TV on\" fail until it is back.",
+    )
+    .fix(&[
+        "# Raspberry Pi (KMS): add to /boot/firmware/cmdline.txt: video=HDMI-A-1:D",
+        "# older firmware: hdmi_force_hotplug=1 in config.txt",
+    ])
 }
 
 /// Poll every logical address: find new devices, notice gone ones. At start, every 10
@@ -469,12 +537,23 @@ async fn rescan(app: Arc<App>) {
     }
 }
 
+/// Ask the power of `cec.power_poll` devices. One that does not answer is asked only every
+/// fifth round until it answers again (design 7.2).
 async fn poll_power(app: Arc<App>) {
+    let mut round = 0u64;
     loop {
+        round = round.wrapping_add(1);
         let cfg = app.cfg();
         tokio::time::sleep(Duration::from_secs(cfg.cec.power_poll_secs)).await;
         for id in &cfg.cec.power_poll {
-            let Some(la) = app.model.lock().unwrap().la_of(id) else { continue };
+            let (la, misses) = {
+                let model = app.model.lock().unwrap();
+                (model.la_of(id), model.devices.get(id).map(|d| d.live.misses).unwrap_or(0))
+            };
+            let Some(la) = la else { continue };
+            if misses >= 2 && round % 5 != 0 {
+                continue;
+            }
             if let Err(CecError::Nack) = request(&app, la, &[GIVE_DEVICE_POWER_STATUS], REPORT_POWER_STATUS).await {
                 let event = app.model.lock().unwrap().missed(la);
                 app.emit(event.into_iter().collect());
@@ -542,6 +621,8 @@ fn has_set_audio_volume_level(params: &[u8]) -> bool {
 
 /// Second handle in monitor mode: messages between other devices (design 8.1).
 async fn monitor(app: Arc<App>, device: String) {
+    // Started again with the adapter after this ends.
+    let _restart = OnDrop(|| app.bus.monitor_started.store(false, Ordering::Relaxed));
     let adapter = match Adapter::open(&device).and_then(|a| a.set_mode(sys::MODE_MONITOR_ALL).map(|_| a)) {
         Ok(a) => a,
         Err(e) => {
@@ -575,7 +656,7 @@ mod tests {
 
     #[test]
     fn playback_answers() {
-        let model = Model { own_phys: 0x2000, own_las: vec![4], ..Default::default() };
+        let model = Model { own_phys: 0x2000, own_las: vec![4], own_la: Some(4), ..Default::default() };
         assert_eq!(answers(&model, &msg(0, 4, &[GIVE_DECK_STATUS, 1])), vec![(4, 0, vec![DECK_STATUS, 0x1a])]);
         assert!(answers(&model, &msg(0, 15, &[REQUEST_ACTIVE_SOURCE])).is_empty());
         assert_eq!(answers(&model, &msg(0, 4, &[0x99])), vec![(4, 0, vec![FEATURE_ABORT, 0x99, 0])]);
@@ -595,11 +676,14 @@ mod tests {
 
     #[test]
     fn virtual_audio_system_answers() {
-        let mut model = Model { own_phys: 0x2000, own_las: vec![4, 5], ..Default::default() };
+        let mut model = Model { own_phys: 0x2000, own_las: vec![4, 5], own_la: Some(4), ..Default::default() };
         let mut board = crate::catalog::board_audio();
         board.live.volume = Some(42);
         model.devices.insert(BOARD_AUDIO.into(), board);
         assert_eq!(answers(&model, &msg(0, 5, &[GIVE_AUDIO_STATUS])), vec![(5, 0, vec![REPORT_AUDIO_STATUS, 42])]);
-        assert_eq!(answers(&model, &msg(0, 5, &[INITIATE_ARC])), vec![(5, 0, vec![REPORT_ARC_INITIATED])]);
+        let refused = vec![(5, 0, vec![FEATURE_ABORT, REQUEST_ARC_INITIATION, ABORT_REFUSED])];
+        assert_eq!(answers(&model, &msg(0, 5, &[REQUEST_ARC_INITIATION])), refused);
+        // Never a Feature Abort to the unregistered address.
+        assert!(answers(&model, &msg(15, 5, &[0x99])).is_empty());
     }
 }

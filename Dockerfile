@@ -4,7 +4,8 @@ ARG ALPINE=3.22
 
 FROM rust:1-alpine${ALPINE} AS build
 RUN apk add --no-cache musl-dev
-ARG APP_VERSION
+# Empty without the build argument: the binary then reports its Cargo.toml version.
+ARG APP_VERSION=""
 ENV APP_VERSION=${APP_VERSION}
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rustfmt.toml ./

@@ -55,9 +55,12 @@
 <script>
 // Board calls are under /api; each HDMI port's calls under /cecN/api (N from 0).
 const base = location.pathname.replace(/\/$/, "");
-let port = location.hash.slice(1);
-const api = (p) => base + (p.startsWith("/api/ports") || p === "/api/pair" ? "" : "/" + port) + p;
-let snap = null, board = null, events = null;
+const PORT_ID = /^cec\d+$/;
+const BOARD = ["/api/ports", "/api/pair", "/api/config"];
+// Only ids the server listed: a crafted #hash must never become part of a URL.
+let port = "";
+const api = (p) => base + (BOARD.some((b) => p.startsWith(b)) ? "" : "/" + port) + p;
+let snap = null, board = null, events = null, asked = false;
 
 // API token (http.token): asked once, kept in this browser only.
 function token() {
@@ -68,11 +71,15 @@ async function call(path, options = {}) {
   const headers = { "Content-Type": "application/json", ...(token() ? { Authorization: "Bearer " + token() } : {}) };
   const r = await fetch(api(path), { ...options, headers });
   if (r.status === 401) {
-    const t = prompt("API token (http.token)");
-    if (t) {
-      try { localStorage.setItem("token", t); } catch (e) {}
-      location.reload();
+    if (!asked) {
+      asked = true;
+      const t = prompt("API token (http.token)");
+      if (t) {
+        try { localStorage.setItem("token", t); } catch (e) {}
+        location.reload();
+      }
     }
+    throw new Error("token required");
   }
   return r;
 }
@@ -82,36 +89,46 @@ async function post(path, body) {
   return r.headers.get("content-type")?.includes("json") ? r.json() : null;
 }
 
-const boardPost = (path, body) => post(path, body).then(load);
+const boardPost = (path, body) => post(path, body).then(load, report);
+
+function report(e) {
+  document.getElementById("sub").textContent = "Error: " + e.message;
+}
 
 function pick(id) {
+  if (!PORT_ID.test(id)) return;
   port = id;
-  history.replaceState(null, "", "#" + id);
+  if (location.hash !== "#" + id) history.replaceState(null, "", "#" + id);
+  snap = null;
   document.getElementById("log").innerHTML = "";
   if (events) events.close();
   events = new EventSource(api("/api/events") + (token() ? "?token=" + encodeURIComponent(token()) : ""));
   events.onmessage = (m) => {
     document.getElementById("log").insertAdjacentHTML("afterbegin", `<div>${new Date().toLocaleTimeString()} ${esc(m.data)}</div>`);
-    load();
+    soon();
   };
+  events.onerror = () => { if (events.readyState === EventSource.CLOSED) report(new Error("live updates stopped")); };
   load();
 }
 
-async function toggle(hdmi, enabled) {
-  const r = await post(`/api/ports/${hdmi}/enabled`, { enabled: !enabled });
-  if (r?.restart_needed) alert(`HDMI ${hdmi} is ${enabled ? "off" : "on"} after the app restarts.`);
+async function toggle(id, enabled) {
+  try {
+    const r = await post(`/api/ports/${id}/enabled`, { enabled: !enabled });
+    if (r && !r.ok) alert(r.error);
+    else if (r?.restart_needed) alert(`The port is ${enabled ? "off" : "on"} after the app restarts.`);
+  } catch (e) { report(e); }
   load();
 }
 
 function portRow(p) {
   const state = !p.enabled ? `<span class="badge off">off</span>` : `<span class="badge ${p.up ? "on" : "off"}">${p.up ? "connected" : "not open"}</span>`;
-  return `<div class="row dev"><button class="${p.id === port ? "current" : ""}" onclick="pick('${p.id}')">HDMI ${p.hdmi}</button>
+  return `<div class="row dev"><button class="${p.id === port ? "current" : ""}" onclick="pick('${esc(p.id)}')">HDMI ${p.hdmi}</button>
     <span>${esc(p.name)}</span><span class="muted">${esc(p.device)}</span>${state}
-    <button onclick="toggle(${p.hdmi}, ${p.enabled})">${p.enabled ? "Turn off" : "Turn on"}</button></div>`;
+    <button onclick="toggle('${esc(p.id)}', ${p.enabled})">${p.enabled ? "Turn off" : "Turn on"}</button></div>`;
 }
 
 function apply(device, fields) {
-  return post("/api/cmd", { id: "web-" + Date.now(), from: "web", action: "apply", targets: [{ device, ...fields }] }).then(show);
+  return post("/api/cmd", { id: "web-" + Date.now(), from: "web", action: "apply", targets: [{ device, ...fields }] }).then(show, report);
 }
 
 function show(reply) {
@@ -121,34 +138,49 @@ function show(reply) {
 }
 
 function esc(s) {
-  return String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 }
 
 function deviceRow(d, st) {
-  const c = d.capabilities, s = st || {};
+  const c = d.capabilities, s = st || {}, id = esc(d.id);
   const parts = [];
-  if (c.power) parts.push(`<button onclick="apply('${d.id}',{power:'on'})">On</button><button onclick="apply('${d.id}',{power:'standby'})">Standby</button>`);
+  if (c.power) parts.push(`<button onclick="apply('${id}',{power:'on'})">On</button><button onclick="apply('${id}',{power:'standby'})">Standby</button>`);
   if (c.source) parts.push(`<select onchange="apply('bus',{source:this.value})">${c.source.options.map((o) =>
     `<option value="${esc(o.id)}" ${snap.state.bus.source === o.id ? "selected" : ""}>${esc(o.name)}</option>`).join("")}</select>`);
-  if (c.system_audio) parts.push(`<button onclick="apply('${d.id}',{system_audio:'${s.system_audio === "on" ? "off" : "on"}'})">System audio ${s.system_audio === "on" ? "off" : "on"}</button>`);
-  if (c.volume) parts.push(`<button onclick="apply('${d.id}',{volume:'down'})">Vol -</button><button onclick="apply('${d.id}',{volume:'up'})">Vol +</button><button onclick="apply('${d.id}',{volume:'mute'})">Mute</button>`);
-  if (c.audio_input) parts.push(`<select onchange="apply('${d.id}',{audio_input:this.value})"><option value="" disabled selected>Audio input</option>${c.audio_input.options.map((o) => `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join("")}</select>`);
+  if (c.system_audio) parts.push(`<button onclick="apply('${id}',{system_audio:'${s.system_audio === "on" ? "off" : "on"}'})">System audio ${s.system_audio === "on" ? "off" : "on"}</button>`);
+  if (c.volume) parts.push(`<button onclick="apply('${id}',{volume:'down'})">Vol -</button><button onclick="apply('${id}',{volume:'up'})">Vol +</button><button onclick="apply('${id}',{volume:'${s.muted ? "unmute" : "mute"}'})">${s.muted ? "Unmute" : "Mute"}</button>`);
+  if (c.audio_input) parts.push(`<select onchange="apply('${id}',{audio_input:this.value})"><option value="" disabled selected>Audio input</option>${c.audio_input.options.map((o) => `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join("")}</select>`);
   const power = s.power ? `<span class="badge ${s.power === "on" ? "on" : "off"}">${esc(s.power)}</span>` : "";
   const online = d.id === "bus" ? "" : `<span class="badge ${s.online ? "on" : "off"}">${s.online ? "online" : "offline"}</span>`;
   const vol = s.volume != null ? `<span class="muted">volume ${s.volume}${s.muted ? " (muted)" : ""}</span>` : "";
-  const extra = d.id === "bus" ? "" : `<button onclick="rename('${d.id}')">Rename</button><button onclick="forget('${d.id}')">Forget</button>`;
-  return `<div class="dev"><div class="row"><b>${esc(d.name)}</b><span class="muted">${esc(d.id)} ${esc(d.vendor || "")}</span>${online}${power}${vol}</div>
+  const extra = d.id === "bus" ? "" : `<button onclick="rename('${id}')">Rename</button><button onclick="forget('${id}')">Forget</button>`;
+  return `<div class="dev"><div class="row"><b>${esc(d.name)}</b><span class="muted">${id} ${esc(d.vendor || "")}</span>${online}${power}${vol}</div>
     <div class="row" style="margin-top:6px">${parts.join("")}${extra}</div></div>`;
 }
 
+// Events come in bursts (a held volume key): one reload for the burst.
+let timer = null;
+function soon() {
+  clearTimeout(timer);
+  timer = setTimeout(load, 300);
+}
+
 async function load() {
-  board = await (await call("/api/ports")).json();
-  document.getElementById("ports").innerHTML = board.ports.map(portRow).join("");
-  document.getElementById("pairing").textContent = board.pairing_secs_left ? `open for ${board.pairing_secs_left}s` : "";
-  if (!board.ports.some((p) => p.id === port)) {
-    return pick((board.ports.find((p) => p.enabled) || board.ports[0]).id);
+  try {
+    board = await (await call("/api/ports")).json();
+    document.getElementById("ports").innerHTML = board.ports.map(portRow).join("");
+    document.getElementById("pairing").textContent = board.pairing_secs_left ? `open for ${board.pairing_secs_left}s` : "";
+    if (!board.ports.some((p) => p.id === port)) {
+      const wanted = board.ports.find((p) => p.id === location.hash.slice(1));
+      return pick((wanted || board.ports.find((p) => p.enabled) || board.ports[0]).id);
+    }
+    const asking = port;
+    const state = await (await call("/api/state")).json();
+    if (asking !== port) return; // switched ports meanwhile
+    snap = state;
+  } catch (e) {
+    return report(e);
   }
-  snap = await (await call("/api/state")).json();
   document.getElementById("name").textContent = snap.info.name;
   document.getElementById("sub").textContent = `${snap.info.node} - version ${snap.info.version} - HDMI address ${snap.state.bus.physical_address || "none"}`;
   document.getElementById("devices").innerHTML = snap.devices.map((d) => deviceRow(d, snap.state.devices[d.id])).join("") || "No devices yet.";
@@ -164,7 +196,7 @@ async function load() {
 function learn(analog) {
   const name = document.getElementById("learnName").value || undefined;
   const target = analog ? { device: "audio", name, audio_input: "input:" + document.getElementById("inputNo").value } : { device: "audio", name };
-  post("/api/cmd", { id: "web-" + Date.now(), from: "web", action: "learn_input", targets: [target] }).then(show);
+  post("/api/cmd", { id: "web-" + Date.now(), from: "web", action: "learn_input", targets: [target] }).then(show, report);
 }
 
 function testInput() {
@@ -173,15 +205,20 @@ function testInput() {
 
 function rename(id) {
   const name = prompt("Name");
-  if (name !== null) post(`/api/devices/${id}/name`, { name }).then(load);
+  if (name !== null) post(`/api/devices/${id}/name`, { name }).then(load, report);
 }
 
 function forget(id) {
-  if (confirm("Forget this device? Its Home Assistant entities are removed.")) post(`/api/devices/${id}/forget`).then(load);
+  if (confirm("Forget this device? Its Home Assistant entities are removed.")) post(`/api/devices/${id}/forget`).then(load, report);
 }
 
 document.getElementById("inputNo").innerHTML = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `<option>${n}</option>`).join("");
-if (port) pick(port); else load();
+// Links from other apps point at a port: /#cec1.
+window.addEventListener("hashchange", () => {
+  const id = location.hash.slice(1);
+  if (id !== port && board?.ports.some((p) => p.id === id)) pick(id);
+});
+load();
 setInterval(load, 10000);
 </script>
 </body>

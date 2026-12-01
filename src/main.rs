@@ -1,7 +1,7 @@
 /// Release version: APP_VERSION at build time (set by CI from the git tag), else Cargo.toml.
 pub const VERSION: &str = match option_env!("APP_VERSION") {
-    Some(v) => v,
-    None => env!("CARGO_PKG_VERSION"),
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
 };
 
 mod app;
@@ -20,6 +20,10 @@ mod store;
 mod web;
 
 use std::path::PathBuf;
+use std::time::Duration;
+
+/// How long to wait at start for the CEC driver (it may load after the container starts).
+const ADAPTER_WAIT: Duration = Duration::from_secs(60);
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).format_timestamp_secs().init();
@@ -28,7 +32,7 @@ fn main() {
         log::error!("cannot create data dir {}: {e}", data_dir.display());
     }
     log::info!("bluetooth-to-hdmi-cec {VERSION} starting");
-    let adapters = cec::sys::adapters();
+    let adapters = find_adapters();
     if adapters.is_empty() {
         log::error!(
             "No HDMI-CEC adapter (/dev/cecN) found; stopping. Check on the host: ls /dev/cec* \
@@ -37,33 +41,41 @@ fn main() {
         );
         std::process::exit(1);
     }
-    // Before any thread starts: become a normal user when that is safe.
-    let peek = config::Config::peek(&data_dir);
-    let paths: Vec<String> = adapters.iter().map(|a| a.1.clone()).collect();
-    let root_reason = privilege::drop_root(&data_dir, peek.http.port, &paths);
 
-    // One gateway per HDMI port. /data holds HDMI 1 and the board settings (HTTP, MQTT,
-    // Bluetooth, phone keys); HDMI 2 and up have their own folder, /data/cec1, ...
-    let board = config::Config::load(&data_dir, 0);
-    let ports: Vec<(u32, String, PathBuf, config::Config)> = adapters
+    // One gateway per HDMI port. /data/config.json holds the board settings (HTTP, MQTT,
+    // Bluetooth, phone keys); each port has a folder named after its hardware port.
+    let dirs: Vec<PathBuf> = adapters.iter().map(|a| data_dir.join(&a.key)).collect();
+    // Before any thread starts: become a normal user when that is safe.
+    let enabled: Vec<String> = adapters
+        .iter()
+        .zip(&dirs)
+        .filter(|(_, dir)| config::Config::peek(dir).cec.enabled)
+        .map(|(a, _)| a.path.clone())
+        .collect();
+    let peek = config::Config::peek(&data_dir);
+    let root_reason = privilege::drop_root(&data_dir, peek.http.port, &enabled);
+
+    let board = config::Config::load_board(&data_dir);
+    board.save_board(&data_dir);
+    let ports: Vec<_> = adapters
         .into_iter()
-        .map(|(n, path)| {
-            let dir = if n == 0 { data_dir.clone() } else { data_dir.join(format!("cec{n}")) };
+        .zip(dirs)
+        .map(|(a, dir)| {
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 log::error!("cannot create {}: {e}", dir.display());
             }
-            let mut cfg = config::Config::load(&dir, n);
-            cfg.share_board_settings(&board);
-            cfg.save(&dir);
+            let cfg = config::Config::load_port(&dir, a.number, &board);
+            cfg.save_port(&dir);
             let state = if cfg.cec.enabled { "on" } else { "turned off (cec.enabled)" };
-            log::info!("HDMI {}: {path}, \"{}\", {state}", n + 1, cfg.name);
-            (n, path, dir, cfg)
+            log::info!("HDMI {}: {} ({}), \"{}\", {state}", a.number + 1, a.path, a.key, cfg.name);
+            (a, dir, cfg)
         })
         .collect();
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
     rt.block_on(async move {
-        let gateways: Vec<_> = ports.into_iter().map(|(n, path, dir, cfg)| app::App::new(n, path, dir, cfg)).collect();
+        let gateways: Vec<_> =
+            ports.into_iter().map(|(a, dir, cfg)| app::App::new(a.number, a.path, dir, cfg)).collect();
         for app in &gateways {
             if let Some(reason) = &root_reason {
                 app.set_problem(app::Problem::new("root", app::Level::Info, "Runs as root", reason.clone()));
@@ -73,6 +85,9 @@ fn main() {
                 tokio::spawn(cec::bus::run(app.clone()));
                 tokio::spawn(session::run(app.clone()));
                 tokio::spawn(mqtt::run(app.clone()));
+            } else {
+                // Remove what an earlier run left on the broker for this port.
+                tokio::spawn(mqtt::retire(app.clone()));
             }
         }
         // Phone keys and pairing belong to the board: the first port that is on handles them.
@@ -81,7 +96,8 @@ fn main() {
             tokio::spawn(hid::run(main.clone()));
             tokio::spawn(bluez::run(main.clone()));
         }
-        tokio::spawn(web::run(gateways.clone(), main));
+        tokio::spawn(bluez::share_host_id(gateways.clone()));
+        tokio::spawn(web::run(gateways.clone(), main, data_dir, board.unreadable));
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
@@ -92,4 +108,24 @@ fn main() {
             app.flush();
         }
     });
+}
+
+/// The adapters, waiting up to `ADAPTER_WAIT` for the first one. Port keys are made unique.
+fn find_adapters() -> Vec<cec::sys::Found> {
+    let start = std::time::Instant::now();
+    let mut found = cec::sys::adapters();
+    if found.is_empty() {
+        log::warn!("no HDMI-CEC adapter yet; waiting up to {}s for the driver", ADAPTER_WAIT.as_secs());
+    }
+    while found.is_empty() && start.elapsed() < ADAPTER_WAIT {
+        std::thread::sleep(Duration::from_secs(5));
+        found = cec::sys::adapters();
+    }
+    let mut seen = std::collections::HashSet::new();
+    for a in &mut found {
+        if !seen.insert(a.key.clone()) {
+            a.key = format!("{}-cec{}", a.key, a.number);
+        }
+    }
+    found
 }

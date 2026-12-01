@@ -15,7 +15,7 @@ services:
     # container. The CEC device number differs per kernel, hence the wide rule. Stricter:
     # remove both, and list each adapter (devices: - /dev/cec0) and /dev/input with "c 13:* rmw".
     device_cgroup_rules:
-      - "c *:* rmw"
+      - "c *:* rw"
     volumes:
       - /dev:/host/dev:ro
       - /dev/input:/dev/input:ro

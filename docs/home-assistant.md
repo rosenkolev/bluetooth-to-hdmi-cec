@@ -10,7 +10,7 @@ With MQTT discovery, every CEC device becomes a Home Assistant device linked to 
 | Source (on the gateway) | select |
 | Audio input (learned, on the receiver) | select |
 | System audio | switch |
-| Volume | number (receivers that accept a level), buttons volume up, down, mute |
+| Volume | number (receivers that accept a level), buttons volume up, down, mute, unmute |
 | Remote keys out | buttons for the keys in `ha.key_buttons` |
 | Remote keys in | event entity `remote_key` |
 | Gateway | sensor "Active source", binary_sensor "Setup problem" (diagnostic), button "Rescan devices" |
@@ -18,6 +18,11 @@ With MQTT discovery, every CEC device becomes a Home Assistant device linked to 
 Unique ids are `<node>_<device>_<capability>`, for example `bt2cec_ab12cd34_tv_power`.
 They never change. A device that is unplugged shows "unavailable" and comes back with the
 same entities. **Forget** in the web UI removes a device and its entities for good.
+
+Entity ids come from names when HA first creates them: `switch.lg_tv_power`, and for the
+gateway itself its name, for example `sensor.raspberry_pi_5_hdmi_1_active_source`. Devices
+seen on HDMI 2 and up start with the port, `switch.hdmi2_lg_tv_power`, so two ports that
+see the same TV get different ids. A port turned off in the web UI removes its entities.
 
 ## Automations
 

@@ -13,10 +13,6 @@ updates:
       cargo-security:
         applies-to: security-updates
         patterns: ["*"]
-    ignore:
-      # symphonia 0.6 rewrote its decoding API; it needs its own port and a playback test.
-      - dependency-name: symphonia
-        versions: [">=0.6"]
 
   # Workflow actions (checkout, hadolint, markdownlint, cspell, ...) only run in CI.
   # Ignore them for security updates too, so they never open PRs.

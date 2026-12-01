@@ -4,34 +4,43 @@
 use crate::app::{App, Level, Problem};
 use evdev::{BusType, EventSummary, KeyCode};
 use peerlink::{Action, Command, Key, Target, Volume};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// How long an input device that is not a paired phone is left alone.
+const RECHECK: Duration = Duration::from_secs(60);
 
 pub async fn run(app: Arc<App>) {
     if !app.cfg().hid.enabled {
         return;
     }
-    let open: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
-    loop {
-        if std::fs::read_dir("/dev/input").is_err() {
-            app.set_problem(
-                Problem::new("hid", Level::Info, "Phone keys are off", "/dev/input is not available in the container.")
-                    .fix(&[
-                        "# Docker: mount /dev/input and add device_cgroup_rules: [\"c 13:* rmw\"]",
-                        "# or set hid.enabled to false",
-                    ]),
-            );
+    if std::fs::read_dir("/dev/input").is_err() {
+        let problem = if std::env::var("SUPERVISOR_TOKEN").is_ok() {
+            Problem::new("hid", Level::Info, "Phone keys are off", "Home Assistant apps get no input devices.")
         } else {
-            app.clear_problem("hid");
-        }
-        let candidates: Vec<(PathBuf, evdev::Device)> =
-            evdev::enumerate().filter(|(path, d)| !open.lock().unwrap().contains(path) && has_remote_keys(d)).collect();
+            Problem::new("hid", Level::Info, "Phone keys are off", "/dev/input is not available in the container.")
+                .fix(&["# Docker: mount /dev/input read-only", "# or set hid.enabled to false"])
+        };
+        return app.set_problem(problem);
+    }
+    let open: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
+    // Devices that are not paired phones (a keyboard, the TV's own remote input): checked
+    // again only now and then, so BlueZ is not asked every few seconds.
+    let mut rejected: HashMap<PathBuf, Instant> = HashMap::new();
+    loop {
+        rejected.retain(|_, at| at.elapsed() < RECHECK);
+        let candidates: Vec<(PathBuf, evdev::Device)> = evdev::enumerate()
+            .filter(|(path, d)| {
+                !open.lock().unwrap().contains(path) && !rejected.contains_key(path) && has_remote_keys(d)
+            })
+            .collect();
         // Ask BlueZ only when there is something new to decide.
         let phones = if candidates.is_empty() { HashSet::new() } else { crate::bluez::paired_phones().await };
         for (path, mut device) in candidates {
             if !wanted(&app, &device, &phones) {
+                rejected.insert(path, Instant::now());
                 continue;
             }
             let name = device.name().unwrap_or("input device").to_string();

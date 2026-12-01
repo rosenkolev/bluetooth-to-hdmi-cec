@@ -74,6 +74,13 @@ pub async fn apply_target(
     origin: &str,
     timeout: Duration,
 ) -> (Vec<FieldResult>, Vec<(usize, Confirm)>) {
+    // No lock for a device that does not exist: names from MQTT must not grow the lock map.
+    let known = t.device == crate::catalog::BUS || app.model.lock().unwrap().devices.contains_key(&t.device);
+    if !known {
+        let message = format!("No device \"{}\"", t.device);
+        let results = t.fields().into_iter().map(|(f, _)| FieldResult::error(&t.device, f, "unknown_device", &message));
+        return (results.collect(), Vec::new());
+    }
     // Before waiting for the device: a newer level stops the steps toward an older one.
     let generation = matches!(t.volume, Some(Volume::Level(_)))
         .then(|| app.model.lock().unwrap().next_volume_generation(&t.device))
@@ -381,8 +388,9 @@ async fn set_volume(app: &App, device: &str, la: u8, volume: &Volume, generation
         Volume::Step(s) if s == "up" => 0x41,
         Volume::Step(s) if s == "down" => 0x42,
         Volume::Step(s) if s == "mute" || s == "unmute" => {
-            let muted = audio_status(app, la).await.map(|(_, m)| m);
-            if muted == Some(s == "mute") {
+            // The key toggles: without the current state it could do the opposite.
+            let (_, muted) = audio_status(app, la).await.ok_or(CecError::NoResponse)?;
+            if muted == (s == "mute") {
                 return Ok(());
             }
             0x43
@@ -430,7 +438,9 @@ fn board_volume(app: &Arc<App>, value: &Value) -> Result<Value, FieldError> {
         let live = &model.devices.get(BOARD_AUDIO).ok_or(("unknown_device", "No virtual audio system".into()))?.live;
         let (mut level, mut muted) = (live.volume.unwrap_or(50), live.muted.unwrap_or(false));
         match value {
-            Value::Number(n) => level = n.as_u64().unwrap_or(0).min(100) as u8,
+            Value::Number(n) => {
+                level = n.as_f64().ok_or_else(|| invalid("bad volume"))?.clamp(0.0, 100.0).round() as u8
+            }
             Value::String(s) if s == "up" => level = (level + 2).min(100),
             Value::String(s) if s == "down" => level = level.saturating_sub(2),
             Value::String(s) if s == "mute" => muted = true,
@@ -586,7 +596,10 @@ pub async fn read_value(app: &App, device: &str, field: &str) -> Option<Value> {
             .ok()
             .and_then(|m| m.params().first().map(|&s| json!(power_name(s)))),
         ("source", _) => {
-            let _ = bus::request(app, LA_BROADCAST, &[REQUEST_ACTIVE_SOURCE], ACTIVE_SOURCE).await;
+            // The board does not receive its own answer: when it is the source, it knows.
+            if !app.model.lock().unwrap().board_active {
+                let _ = bus::request(app, LA_BROADCAST, &[REQUEST_ACTIVE_SOURCE], ACTIVE_SOURCE).await;
+            }
             app.model.lock().unwrap().value(BUS, "source")
         }
         ("system_audio", Some(la)) => bus::request(app, la, &[GIVE_SYSTEM_AUDIO_MODE_STATUS], SYSTEM_AUDIO_MODE_STATUS)
@@ -609,6 +622,10 @@ async fn learn_input(app: &App, t: &Target) -> FieldResult {
         app.model.lock().unwrap().set_learned(true, Choice { id: input.clone(), name });
         app.emit(Vec::new());
         return FieldResult::ok(&t.device, "audio_input", json!(input), true);
+    }
+    if app.model.lock().unwrap().board_active {
+        let message = "The board itself is the active source: select the HDMI input to learn first";
+        return FieldResult::error(BUS, "source", "invalid", message);
     }
     match bus::request(app, LA_BROADCAST, &[REQUEST_ACTIVE_SOURCE], ACTIVE_SOURCE).await {
         Ok(m) => {

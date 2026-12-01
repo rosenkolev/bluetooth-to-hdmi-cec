@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.1
+
+- Each HDMI port keeps its id by hardware port, not kernel number; board settings in
+  `/data/config.json`, port settings in a folder per port; waits a minute for the CEC driver.
+- Pairing: a speaker on the same host is found by machine id (works on a bridge network).
+- CEC: a device that takes another's address is probed again; ids survive a slow vendor
+  answer; flapping hot-plug no longer rescans and logs every few seconds; held keys time out;
+  busy buses fall back to the unregistered address; ARC requests are refused properly.
+- Home Assistant: stale entities are removed after a restart or when a port is turned off;
+  board audio entities stay while the TV is off; entity ids differ per port; Unmute button.
+- Security: the web UI checks the port id from the link, the advertised address is learned
+  only from accepted requests, ingress is trusted only as a Home Assistant app, the API is
+  closed when the settings cannot be read, and the device rule no longer allows `mknod`.
+- MQTT: wildcard peer topics are ignored; expired commands are dropped.
+
 ## 0.2.0
 
 - Every HDMI-CEC adapter is found at start, one gateway per HDMI port; a port can be turned

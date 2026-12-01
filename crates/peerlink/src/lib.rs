@@ -27,6 +27,19 @@ pub fn valid_node(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
+/// A peer's `base` is safe to subscribe under: one plain topic prefix (no wildcards, no empty
+/// level at either end) that does not overlap `own`.
+pub fn safe_base(base: &str, own: &str) -> bool {
+    let plain = !base.is_empty() && !base.contains(['+', '#']) && !base.starts_with('/') && !base.ends_with('/');
+    let overlaps = |a: &str, b: &str| a == b || a.starts_with(&format!("{b}/"));
+    plain && (own.is_empty() || !(overlaps(base, own) || overlaps(own, base)))
+}
+
+/// Milliseconds since the Unix epoch.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -45,6 +58,10 @@ pub struct Info {
     pub peer_api: u32,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
+    /// Machine id of the host (D-Bus `GetMachineId`): two peers with the same id run on the
+    /// same host, whatever their network addresses.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host: String,
 }
 
 // ---------------------------------------------------------------- commands
@@ -84,6 +101,9 @@ pub struct Command {
     /// `session.end` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delay_secs: Option<u64>,
+    /// Unix time in ms after which the command must not run (queued during a broker outage).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_ms: Option<u64>,
 }
 
 fn yes() -> bool {
@@ -107,7 +127,13 @@ impl Command {
             stop_on_error: true,
             restore: None,
             delay_secs: None,
+            expires_ms: None,
         }
+    }
+
+    /// The command arrived after its `expires_ms`.
+    pub fn expired(&self) -> bool {
+        self.expires_ms.is_some_and(|e| now_ms() > e)
     }
 }
 
@@ -438,6 +464,16 @@ mod tests {
         assert!(!f.first("ha", "1", t + Duration::from_secs(5)));
         assert!(f.first("other", "1", t));
         assert!(f.first("ha", "1", t + Duration::from_secs(61)));
+    }
+
+    #[test]
+    fn bases() {
+        assert!(safe_base("bluetooth-to-hdmi-cec/bt2cec_1", "bluetooth-to-speaker/x"));
+        assert!(!safe_base("#", ""));
+        assert!(!safe_base("a/+/b", ""));
+        assert!(!safe_base("", ""));
+        assert!(!safe_base("a/b", "a"));
+        assert!(!safe_base("a", "a/b"));
     }
 
     #[test]

@@ -1,18 +1,23 @@
 # Configuration
 
-Settings live in `config.json` in the data folder (`/data`). The web UI shows them; most
-changes need a restart, and the UI says when.
-
 At start the app finds every HDMI-CEC adapter (`/dev/cecN`, or `/host/dev/cecN` when the
 host's `/dev` is mounted there) and runs one gateway per HDMI port, each with its own name,
-id, devices and Home Assistant entities. Without any adapter it stops with a message.
+id, devices and Home Assistant entities. It waits up to a minute for the CEC driver; without
+any adapter it then stops with a message.
 
-- `/data/config.json`: HDMI 1 (`cec0`), and the board settings (`http`, `mqtt`,
-  `bluetooth`, `hid`) used by every port.
-- `/data/cec1/config.json`, ...: HDMI 2 and up: `name`, `cec`, `ha`, `quirks`.
+Settings are JSON files in the data folder (`/data`). Change them with the API (or edit the
+file and restart); the web UI only turns ports on and off. Most changes need a restart, and
+the API answers `restart_needed`.
 
-The web UI is one page for all ports; the API of HDMI N is under `/cec{N-1}/api/...`.
-Pairing and phone keys go to the first port that is on.
+- `/data/config.json`: the board settings (`http`, `mqtt`, `bluetooth`, `hid`), for every
+  port. API: `GET` and `PUT /api/config`.
+- `/data/<port>/config.json`: one HDMI port (`name`, `cec`, `ha`, `quirks`). `<port>` is
+  the hardware port from sysfs, for example `fde80000.hdmi`, so a port keeps its id and
+  Home Assistant entities when the kernel numbers the adapters differently. API:
+  `GET` and `PUT /cec{N}/api/config`.
+
+The web UI is one page for all ports; the API of HDMI N+1 (`/dev/cecN`) is under
+`/cec{N}/api/...`. Pairing and phone keys go to the first port that is on.
 
 ## Environment
 
@@ -21,7 +26,7 @@ Environment values win over `config.json` and are never written to it.
 | Variable | Meaning |
 | --- | --- |
 | `GATEWAY_NAME` | Name on the first start; HDMI 2 and up add " HDMI N". Default: board model and HDMI port, for example "Raspberry Pi 4 Model B HDMI 1". |
-| `GATEWAY_ID` | Fixed id of HDMI 1 (at least 8 characters). Keeps the Home Assistant entities after a reinstall with an empty data folder. |
+| `GATEWAY_ID` | Fixed id of the first port (`cec0`, at least 8 characters). Keeps the Home Assistant entities after a reinstall with an empty data folder. |
 | `ADVERTISE_IP` | LAN address of the host, for the link other apps show. Default: the address the web UI was last opened with (on a Docker bridge network the container's own address is not reachable). |
 | `HTTP_PORT` | Web UI and API port, default 8781. Only set here (the health check uses it); as a Home Assistant app it is always 8781. |
 | `INPUT_GID` | The host's `input` group id, so phone keys work for phones that connect after start. |
@@ -30,7 +35,7 @@ Environment values win over `config.json` and are never written to it.
 | `PUID`, `PGID` | User the app runs as after start, default 1000. `RUN_AS_ROOT=1` keeps root. |
 | `RUST_LOG` | `info`, `debug` (shows every CEC frame). |
 
-## config.json
+## Settings
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -39,7 +44,7 @@ Environment values win over `config.json` and are never written to it.
 | `http.allowed_hosts` | `[]` | Host names the web UI may be opened with, besides IP addresses, `localhost` and `*.local` |
 | `cec.enabled` | `true` | Use this HDMI port. A port that is off is still shown in the web UI (HDMI ports), where it can be turned on again. |
 | `cec.device_type` | `playback` | How the board shows up on the bus: `playback`, `recorder` or `tuner` |
-| `cec.physical_address` | empty | Address to use while the TV is off, for example `2.0.0.0`. Empty: the last address read from the TV. |
+| `cec.physical_address` | empty | Physical address for adapters that take one from software (no EDID), for example `2.0.0.0`. Empty: the last address read from the TV, while the TV is off. |
 | `cec.osd_name` | the name | Name in the TV's input list, at most 14 characters |
 | `cec.audio_system` | `false` | Virtual audio system: TV volume keys go to consumers (the speaker). The TV mutes its own speakers while this is on. |
 | `cec.monitor_all` | `false` | Also see messages between other devices. Needs `NET_ADMIN` and driver support. |
@@ -76,7 +81,8 @@ LG (`00E091`) extra power-off key and a re-wake guard.
 
 | File | Content |
 | --- | --- |
-| `config.json` | Settings |
-| `uid` | Gateway id |
-| `devices.json` | Device ids, names, confirmed capabilities, learned inputs, last physical address |
-| `sessions.json` | Open sessions and the values they will restore |
+| `config.json` | Board settings |
+| `<port>/config.json` | Port settings |
+| `<port>/uid` | Gateway id of the port |
+| `<port>/devices.json` | Device ids, names, confirmed capabilities, learned inputs, last physical address |
+| `<port>/sessions.json` | Open sessions and the values they will restore |

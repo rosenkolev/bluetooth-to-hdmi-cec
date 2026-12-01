@@ -56,7 +56,8 @@ pub struct App {
     pub data_dir: PathBuf,
     pub node: String,
     pub base: String,
-    pub cfg: RwLock<Config>,
+    /// Shared, so reading the settings (on every CEC frame) never copies them.
+    cfg: RwLock<Arc<Config>>,
     pub model: Mutex<Model>,
     pub bus: crate::cec::bus::Bus,
     pub sessions: Mutex<crate::session::Sessions>,
@@ -70,7 +71,14 @@ pub struct App {
     device_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub pairing_until: AtomicU64,
     pub pair_request: Notify,
+    /// When pairing was asked for (unix seconds): a request that waited while BlueZ was
+    /// away is dropped instead of opening the window much later.
+    pub pair_asked_at: AtomicU64,
+    /// Machine id of the host, from D-Bus: tells which peers run on this host.
+    pub host_id: Mutex<String>,
     save_requested: Notify,
+    /// One writer of the data files at a time (the saver task and the stop).
+    flushing: Mutex<()>,
     /// Publishes to MQTT from outside the MQTT task (pairing through the speaker).
     pub mqtt: Mutex<Option<rumqttc::AsyncClient>>,
     pub published: Mutex<crate::mqtt::Published>,
@@ -78,9 +86,10 @@ pub struct App {
 
 impl App {
     pub fn new(hdmi: u32, device: String, data_dir: PathBuf, cfg: Config) -> Arc<App> {
-        let fixed_id = std::env::var("GATEWAY_ID").ok().filter(|s| s.len() >= 8 && hdmi == 0);
+        let fixed_id = std::env::var("GATEWAY_ID").ok().filter(|s| s.chars().count() >= 8 && hdmi == 0);
         let uid = fixed_id.unwrap_or_else(|| load_uid(&data_dir));
-        let node: String = format!("bt2cec_{}", &uid[..8])
+        let short: String = uid.chars().take(8).collect();
+        let node: String = format!("bt2cec_{short}")
             .to_lowercase()
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
@@ -93,7 +102,7 @@ impl App {
         Arc::new(App {
             base: format!("bluetooth-to-hdmi-cec/{node}"),
             node,
-            cfg: RwLock::new(cfg),
+            cfg: RwLock::new(Arc::new(cfg)),
             model: Mutex::new(model),
             bus: crate::cec::bus::Bus::default(),
             sessions: Mutex::new(sessions),
@@ -104,7 +113,10 @@ impl App {
             device_locks: Mutex::new(HashMap::new()),
             pairing_until: AtomicU64::new(0),
             pair_request: Notify::new(),
+            pair_asked_at: AtomicU64::new(0),
+            host_id: Mutex::new(String::new()),
             save_requested: Notify::new(),
+            flushing: Mutex::new(()),
             mqtt: Mutex::new(None),
             published: Mutex::default(),
             hdmi,
@@ -113,8 +125,18 @@ impl App {
         })
     }
 
-    pub fn cfg(&self) -> Config {
+    pub fn cfg(&self) -> Arc<Config> {
         self.cfg.read().unwrap().clone()
+    }
+
+    pub fn set_cfg(&self, cfg: Config) {
+        *self.cfg.write().unwrap() = Arc::new(cfg);
+    }
+
+    /// Ask the board's pairing task to open the window.
+    pub fn ask_pairing(&self) {
+        self.pair_asked_at.store(now(), Ordering::Relaxed);
+        self.pair_request.notify_one();
     }
 
     pub fn notify(&self) {
@@ -183,16 +205,19 @@ impl App {
 
     pub fn info(&self) -> peerlink::Info {
         let cfg = self.cfg();
-        let ip = crate::net::local_ip().map(|i| i.to_string()).unwrap_or_default();
+        let url = crate::net::local_ip()
+            .map(|ip| format!("http://{}/#cec{}", std::net::SocketAddr::new(ip, cfg.http.port), self.hdmi))
+            .unwrap_or_default();
         peerlink::Info {
             app: "bluetooth-to-hdmi-cec".into(),
             role: peerlink::Role::Gateway,
             node: self.node.clone(),
             base: self.base.clone(),
-            name: cfg.name,
+            name: cfg.name.clone(),
             version: crate::VERSION.into(),
             peer_api: peerlink::PEER_API,
-            url: format!("http://{ip}:{}/#cec{}", cfg.http.port, self.hdmi),
+            url,
+            host: self.host_id.lock().unwrap().clone(),
         }
     }
 
@@ -206,8 +231,9 @@ impl App {
         }
     }
 
-    pub fn save_config(&self) {
-        self.cfg().save(&self.data_dir);
+    /// Write this port's settings. Blocking: callers on the runtime use `spawn_blocking`.
+    pub fn save_config(&self) -> bool {
+        self.cfg().save_port(&self.data_dir)
     }
 
     /// Ask the saver task to write the catalog and the sessions soon.
@@ -218,6 +244,7 @@ impl App {
     /// Write the catalog and changed sessions. Blocking: run it with `spawn_blocking`.
     /// The locks are held only to copy the data, never while the disk works.
     pub fn flush(&self) {
+        let _writer = self.flushing.lock().unwrap();
         let devices = {
             let mut model = self.model.lock().unwrap();
             model.catalog_dirty = false;

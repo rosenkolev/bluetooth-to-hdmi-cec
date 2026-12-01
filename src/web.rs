@@ -14,10 +14,12 @@ use serde::Deserialize;
 use serde_json::json;
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Home Assistant's ingress proxy on the Supervisor network.
 const INGRESS_PROXY: IpAddr = IpAddr::V4(Ipv4Addr::new(172, 30, 32, 2));
+const MASK: &str = "********";
 
 const INDEX: &str = include_str!("../web/index.html");
 
@@ -25,23 +27,28 @@ const INDEX: &str = include_str!("../web/index.html");
 struct Board {
     gateways: Vec<Arc<App>>,
     main: Arc<App>,
+    data_dir: PathBuf,
+    /// `/data/config.json` could not be read: its token is unknown, so the API is closed.
+    unreadable: bool,
 }
 
 /// One web server for the board. Each port's API is under `/cec{N}/api/...`; the board's
-/// own calls (ports, pairing, the health check) are under `/api/...`.
-pub async fn run(gateways: Vec<Arc<App>>, main: Arc<App>) {
+/// own calls (ports, settings, pairing, the health check) are under `/api/...`.
+pub async fn run(gateways: Vec<Arc<App>>, main: Arc<App>, data_dir: PathBuf, unreadable: bool) {
     let port = main.cfg().http.port;
+    let board = Arc::new(Board { gateways: gateways.clone(), main, data_dir, unreadable });
     let mut router = Router::new()
         .route("/", get(|| async { ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], INDEX) }))
         .route("/api/info", get(|State(b): State<Arc<Board>>| async move { Json(b.main.info()) }))
         .route("/api/ports", get(ports))
-        .route("/api/ports/{hdmi}/enabled", post(set_enabled))
+        .route("/api/ports/{id}/enabled", post(set_enabled))
+        .route("/api/config", get(get_board_config).put(put_board_config))
         .route("/api/pair", post(pair))
-        .with_state(Arc::new(Board { gateways: gateways.clone(), main: main.clone() }));
+        .with_state(board.clone());
     for app in gateways {
         router = router.nest(&format!("/cec{}", app.hdmi), gateway_routes(app));
     }
-    let router = router.layer(axum::middleware::from_fn_with_state(main, guard));
+    let router = router.layer(axum::middleware::from_fn_with_state(board, guard));
     let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
         Ok(l) => l,
         Err(e) => return log::error!("web UI cannot bind port {port}: {e}"),
@@ -94,23 +101,59 @@ struct EnabledReq {
     enabled: bool,
 }
 
-/// Turn an HDMI port on or off. Takes effect after a restart.
-async fn set_enabled(State(board): State<Arc<Board>>, Path(hdmi): Path<u32>, Json(req): Json<EnabledReq>) -> Response {
-    let Some(app) = board.gateways.iter().find(|a| a.hdmi + 1 == hdmi) else {
+/// Turn an HDMI port (`cecN`) on or off. Takes effect after a restart.
+async fn set_enabled(State(board): State<Arc<Board>>, Path(id): Path<String>, Json(req): Json<EnabledReq>) -> Response {
+    let Some(app) = board.gateways.iter().find(|a| format!("cec{}", a.hdmi) == id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    app.cfg.write().unwrap().cec.enabled = req.enabled;
-    app.save_config();
-    Json(json!({ "ok": true, "restart_needed": true })).into_response()
+    let old = app.cfg();
+    if old.cec.enabled == req.enabled {
+        return Json(json!({ "ok": true, "restart_needed": false })).into_response();
+    }
+    let mut new = (*old).clone();
+    new.cec.enabled = req.enabled;
+    save_port(app, new).await
 }
 
-async fn guard(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
+/// Store a port's new settings and write them; refused when its file was unreadable.
+async fn save_port(app: &Arc<App>, new: Config) -> Response {
+    if new.unreadable {
+        return refused("The settings file could not be read at start; fix it and restart");
+    }
+    let restart_needed = serde_json::to_value(&new.cec).ok() != serde_json::to_value(&app.cfg().cec).ok();
+    app.set_cfg(new);
+    let writer = app.clone();
+    if !tokio::task::spawn_blocking(move || writer.save_config()).await.unwrap_or(false) {
+        return refused("Cannot write the settings file");
+    }
+    app.model.lock().unwrap().catalog_dirty = true; // names, key buttons
+    app.emit(Vec::new());
+    Json(json!({ "ok": true, "restart_needed": restart_needed })).into_response()
+}
+
+fn refused(error: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": error }))).into_response()
+}
+
+async fn guard(State(board): State<Arc<Board>>, req: Request, next: Next) -> Response {
     let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip());
-    let http = app.cfg().http;
+    let cfg = board.main.cfg();
     let request =
         Incoming { method: req.method(), path: req.uri().path(), query: req.uri().query(), headers: req.headers() };
-    match check(&request, peer, &http.token, &http.allowed_hosts) {
-        Ok(()) => next.run(req).await,
+    let access = Access {
+        token: &cfg.http.token,
+        allowed_hosts: &cfg.http.allowed_hosts,
+        ingress: std::env::var("SUPERVISOR_TOKEN").is_ok(),
+        closed: board.unreadable,
+    };
+    match check(&request, peer, &access) {
+        Ok(host_ip) => {
+            // The address the UI was opened with is the host's LAN address (bridge network).
+            if host_ip.is_some_and(crate::net::seen) {
+                board.gateways.iter().for_each(|a| a.notify());
+            }
+            next.run(req).await
+        }
         Err((status, why)) => (status, why).into_response(),
     }
 }
@@ -122,41 +165,56 @@ struct Incoming<'a> {
     headers: &'a HeaderMap,
 }
 
+struct Access<'a> {
+    token: &'a str,
+    allowed_hosts: &'a [String],
+    /// Running as a Home Assistant app: the ingress proxy is trusted.
+    ingress: bool,
+    /// The board settings could not be read: only the ingress and the health check.
+    closed: bool,
+}
+
 /// Who may use the API (design 3.8):
-/// - Home Assistant ingress: only requests from the ingress proxy's address.
+/// - Home Assistant ingress: only requests from the ingress proxy's address, and only when
+///   running as a Home Assistant app.
 /// - Host header: an IP address, `localhost`, `*.local` or `http.allowed_hosts`, so a web
 ///   page cannot reach the API by pointing its own domain at the board (DNS rebinding).
-/// - Token: when set, every API call except `GET /api/info` (the health check) needs it, as
+/// - Token: when set, every API call except `GET .../api/info` (the health check) needs it, as
 ///   `Authorization: Bearer` or, for the event stream, `?token=`.
 /// - Changes only from the same origin (cross-site request forgery).
-fn check(
-    r: &Incoming,
-    peer: Option<IpAddr>,
-    token: &str,
-    allowed_hosts: &[String],
-) -> Result<(), (StatusCode, &'static str)> {
+///
+/// Ok: the Host header's IP address, if it is one.
+fn check(r: &Incoming, peer: Option<IpAddr>, a: &Access) -> Result<Option<IpAddr>, (StatusCode, &'static str)> {
     let text = |name: &str| r.headers.get(name).and_then(|v| v.to_str().ok());
-    let ingress = peer == Some(INGRESS_PROXY);
-    if ingress {
-        return Ok(());
+    if a.ingress && peer == Some(INGRESS_PROXY) {
+        return Ok(None);
     }
     let host = text("host").map(host_name).unwrap_or_default();
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        crate::net::seen(ip);
-    }
-    let known_host = host.parse::<IpAddr>().is_ok()
+    let host_ip = host.parse::<IpAddr>().ok();
+    let known_host = host_ip.is_some()
         || host.eq_ignore_ascii_case("localhost")
         || host.to_ascii_lowercase().ends_with(".local")
-        || allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host));
+        || a.allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(&host));
     if !known_host {
         return Err((StatusCode::FORBIDDEN, "unknown host name: add it to http.allowed_hosts"));
     }
     let health_check = r.method == Method::GET && r.path.ends_with("/api/info");
-    if !token.is_empty() && r.path.contains("/api/") && !health_check {
-        let bearer = text("authorization") == Some(&format!("Bearer {token}"));
-        let query = r.query.into_iter().flat_map(|q| q.split('&')).any(|p| p.strip_prefix("token=") == Some(token));
-        if !bearer && !query {
-            return Err((StatusCode::UNAUTHORIZED, "token required"));
+    if r.path.contains("/api/") && !health_check {
+        if a.closed {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "the settings file could not be read; fix it and restart"));
+        }
+        if !a.token.is_empty() {
+            let bearer =
+                text("authorization").and_then(|v| v.strip_prefix("Bearer ")).is_some_and(|t| same(t, a.token));
+            let query = r
+                .query
+                .into_iter()
+                .flat_map(|q| q.split('&'))
+                .filter_map(|p| p.strip_prefix("token="))
+                .any(|t| same(&percent_decode(t), a.token));
+            if !bearer && !query {
+                return Err((StatusCode::UNAUTHORIZED, "token required"));
+            }
         }
     }
     if r.method != Method::GET && r.method != Method::HEAD {
@@ -171,7 +229,32 @@ fn check(
             return Err((StatusCode::FORBIDDEN, "cross-site request refused"));
         }
     }
-    Ok(())
+    Ok(host_ip)
+}
+
+/// Compare secrets in time that does not depend on where they differ.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// URL query value: `%XX` and `+`.
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |j: usize| bytes.get(j).and_then(|b| (*b as char).to_digit(16));
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if hex(i + 1).is_some() && hex(i + 2).is_some() => {
+                out.push((hex(i + 1).unwrap_or(0) * 16 + hex(i + 2).unwrap_or(0)) as u8);
+                i += 2;
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// "pi.local:8781" -> "pi.local", "[::1]:8781" -> "::1".
@@ -232,14 +315,21 @@ async fn rename(State(app): State<Arc<App>>, Path(id): Path<String>, Json(req): 
     StatusCode::NO_CONTENT
 }
 
-async fn get_config(State(app): State<Arc<App>>) -> Json<Config> {
-    let mut cfg = app.cfg();
+/// Settings with the secrets masked.
+fn masked(cfg: &Config) -> Config {
+    let mut cfg = cfg.clone();
     for secret in [&mut cfg.mqtt.password, &mut cfg.http.token] {
         if !secret.is_empty() {
-            *secret = "********".into();
+            *secret = MASK.into();
         }
     }
-    Json(cfg)
+    cfg
+}
+
+/// A port's settings (`name`, `cec`, `ha`, `quirks`); the board settings are shown but only
+/// change through `/api/config`.
+async fn get_config(State(app): State<Arc<App>>) -> Json<Config> {
+    Json(masked(&app.cfg()))
 }
 
 async fn put_config(State(app): State<Arc<App>>, Json(mut new): Json<Config>) -> Response {
@@ -248,35 +338,56 @@ async fn put_config(State(app): State<Arc<App>>, Json(mut new): Json<Config>) ->
     if new.name.trim().is_empty() {
         new.name = old.name.clone();
     }
+    new.set_board(&old);
     new.unreadable = old.unreadable;
-    if new.mqtt.password == "********" {
+    save_port(&app, new).await
+}
+
+async fn get_board_config(State(board): State<Arc<Board>>) -> Json<Config> {
+    Json(masked(&board.main.cfg()))
+}
+
+/// The board settings (`http`, `mqtt`, `bluetooth`, `hid`) for every port.
+async fn put_board_config(State(board): State<Arc<Board>>, Json(mut new): Json<Config>) -> Response {
+    if board.unreadable {
+        return refused("The settings file could not be read at start; fix it and restart");
+    }
+    new.sanitize();
+    let old = board.main.cfg();
+    if new.mqtt.password == MASK {
         // The stored password goes only to the broker it was entered for.
         let same_broker =
             (&new.mqtt.host, new.mqtt.port, &new.mqtt.username) == (&old.mqtt.host, old.mqtt.port, &old.mqtt.username);
         if !same_broker {
-            let error = "Enter the MQTT password again for the new broker";
-            return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": error }))).into_response();
+            return refused("Enter the MQTT password again for the new broker");
         }
         new.mqtt.password = old.mqtt.password.clone();
     }
-    if new.http.token == "********" {
+    if new.http.token == MASK {
         new.http.token = old.http.token.clone();
     }
-    // Deployment setting: the health check and Home Assistant ingress use the start-up port.
+    // Deployment setting: the health check, the published port and ingress use the start-up port.
     new.http.port = old.http.port;
     let restart_needed = serde_json::to_value(&new.mqtt).ok() != serde_json::to_value(&old.mqtt).ok()
-        || serde_json::to_value(&new.cec).ok() != serde_json::to_value(&old.cec).ok()
         || new.bluetooth.adapter != old.bluetooth.adapter
         || new.hid.enabled != old.hid.enabled;
-    *app.cfg.write().unwrap() = new;
-    app.save_config();
-    app.model.lock().unwrap().catalog_dirty = true; // names, key buttons
-    app.emit(Vec::new());
+    let mut file = (*old).clone();
+    file.set_board(&new);
+    let dir = board.data_dir.clone();
+    if !tokio::task::spawn_blocking(move || file.save_board(&dir)).await.unwrap_or(false) {
+        return refused("Cannot write the settings file");
+    }
+    for app in &board.gateways {
+        let mut cfg = (*app.cfg()).clone();
+        cfg.set_board(&new);
+        app.set_cfg(cfg);
+        app.notify();
+    }
     Json(json!({ "ok": true, "restart_needed": restart_needed })).into_response()
 }
 
 async fn pair(State(board): State<Arc<Board>>) -> StatusCode {
-    board.main.pair_request.notify_one();
+    board.main.ask_pairing();
     StatusCode::NO_CONTENT
 }
 
@@ -297,7 +408,22 @@ mod tests {
         token: &str,
     ) -> Result<(), StatusCode> {
         let r = Incoming { method: &method, path, query, headers: h };
-        check(&r, Some(IpAddr::from(peer)), token, &["tv.example.org".into()]).map_err(|e| e.0)
+        let hosts = ["tv.example.org".to_string()];
+        let a = Access { token, allowed_hosts: &hosts, ingress: true, closed: false };
+        check(&r, Some(IpAddr::from(peer)), &a).map(|_| ()).map_err(|e| e.0)
+    }
+
+    #[test]
+    fn query_token_is_decoded_and_ingress_needs_the_supervisor() {
+        let h = headers(&[("host", "192.168.1.20")]);
+        let r = Incoming { method: &Method::GET, path: "/cec0/api/events", query: Some("token=a%2Bb+c"), headers: &h };
+        let a = Access { token: "a+b c", allowed_hosts: &[], ingress: false, closed: false };
+        assert!(check(&r, None, &a).is_ok());
+        let r = Incoming { method: &Method::GET, path: "/cec0/api/state", query: None, headers: &h };
+        let proxy = Some(INGRESS_PROXY);
+        assert_eq!(check(&r, proxy, &a).map_err(|e| e.0), Err(StatusCode::UNAUTHORIZED));
+        let closed = Access { token: "", allowed_hosts: &[], ingress: false, closed: true };
+        assert_eq!(check(&r, None, &closed).map_err(|e| e.0), Err(StatusCode::SERVICE_UNAVAILABLE));
     }
 
     #[test]

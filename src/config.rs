@@ -179,21 +179,33 @@ impl Config {
         Ok(crate::store::load::<Config>(&Self::path(data_dir))?.unwrap_or_default())
     }
 
-    /// Settings before the privilege drop, when the file may not be readable yet: only the
-    /// HTTP port is used.
-    pub fn peek(data_dir: &Path) -> Config {
-        let mut cfg = Self::from_file(data_dir).unwrap_or_default();
+    /// Settings before the privilege drop, when the file may not be readable yet. Never turns
+    /// saving off.
+    pub fn peek(dir: &Path) -> Config {
+        let mut cfg = Self::from_file(dir).unwrap_or_default();
         cfg.apply_env();
         cfg
     }
 
-    /// Settings of the gateway on `/dev/cec{hdmi}`.
-    pub fn load(data_dir: &Path, hdmi: u32) -> Config {
-        let mut cfg = Self::from_file(data_dir).unwrap_or_else(|e| {
-            log::error!("cannot read {}: {e}; using defaults and not saving", Self::path(data_dir).display());
+    fn read(dir: &Path) -> Config {
+        Self::from_file(dir).unwrap_or_else(|e| {
+            log::error!("cannot read {}: {e}; using defaults and not saving", Self::path(dir).display());
             Config { unreadable: true, ..Config::default() }
-        });
+        })
+    }
+
+    /// The board settings (`BOARD_KEYS`) from `/data/config.json`, with the environment.
+    pub fn load_board(data_dir: &Path) -> Config {
+        let mut cfg = Self::read(data_dir);
         cfg.apply_env();
+        cfg.sanitize();
+        cfg
+    }
+
+    /// Settings of the gateway on HDMI `hdmi + 1`: its own file, plus the board settings.
+    pub fn load_port(dir: &Path, hdmi: u32, board: &Config) -> Config {
+        let mut cfg = Self::read(dir);
+        cfg.set_board(board);
         cfg.sanitize();
         if cfg.name.trim().is_empty() {
             cfg.name = match (env_var("GATEWAY_NAME"), hdmi) {
@@ -205,12 +217,12 @@ impl Config {
         cfg
     }
 
-    /// Settings of the whole board, not of one HDMI port: they come from the main config.
-    pub fn share_board_settings(&mut self, main: &Config) {
-        self.http = main.http.clone();
-        self.mqtt = main.mqtt.clone();
-        self.bluetooth = main.bluetooth.clone();
-        self.hid = main.hid.clone();
+    /// Take the board settings (not those of one HDMI port) from `board`.
+    pub fn set_board(&mut self, board: &Config) {
+        self.http = board.http.clone();
+        self.mqtt = board.mqtt.clone();
+        self.bluetooth = board.bluetooth.clone();
+        self.hid = board.hid.clone();
     }
 
     /// Deployment settings: the environment always wins (empty means unset, as app stores
@@ -288,14 +300,30 @@ impl Config {
         }
     }
 
-    pub fn save(&self, data_dir: &Path) {
-        if self.unreadable {
-            return; // the user's settings are there; defaults must not replace them
-        }
+    /// Write the board settings to `/data/config.json`. Blocking. False when the file was
+    /// unreadable at start: the user's settings are there, defaults must not replace them.
+    pub fn save_board(&self, data_dir: &Path) -> bool {
         let file = Self::from_file(data_dir).unwrap_or_default();
-        crate::store::save(&Self::path(data_dir), &self.without_env(&file));
+        self.save_keys(data_dir, &self.without_env(&file), true)
+    }
+
+    /// Write this port's settings to its own folder. Blocking.
+    pub fn save_port(&self, dir: &Path) -> bool {
+        self.save_keys(dir, self, false)
+    }
+
+    fn save_keys(&self, dir: &Path, cfg: &Config, board: bool) -> bool {
+        if self.unreadable {
+            return false;
+        }
+        let Ok(serde_json::Value::Object(mut map)) = serde_json::to_value(cfg) else { return false };
+        map.retain(|k, _| BOARD_KEYS.contains(&k.as_str()) == board);
+        crate::store::save(&Self::path(dir), &map)
     }
 }
+
+/// Settings of the whole board, in `/data/config.json`; the rest belongs to each HDMI port.
+const BOARD_KEYS: [&str; 4] = ["http", "mqtt", "bluetooth", "hid"];
 
 /// An environment variable; empty counts as unset.
 fn env_var(key: &str) -> Option<String> {
@@ -326,6 +354,20 @@ mod tests {
     fn model_names() {
         assert_eq!(shorten_model("Raspberry Pi 4 Model B Rev 1.4"), "Raspberry Pi 4 Model B");
         assert_eq!(shorten_model("Radxa ROCK 5B"), "Radxa ROCK 5B");
+    }
+
+    #[test]
+    fn board_and_port_files_split_the_keys() {
+        let dir = std::env::temp_dir().join(format!("b2c-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("port")).unwrap();
+        let mut c = Config { name: "TV".into(), ..Default::default() };
+        c.mqtt.password = "pw".into();
+        assert!(c.save_board(&dir) && c.save_port(&dir.join("port")));
+        let board = std::fs::read_to_string(dir.join("config.json")).unwrap();
+        let port = std::fs::read_to_string(dir.join("port/config.json")).unwrap();
+        assert!(board.contains("\"pw\"") && !board.contains("\"TV\""));
+        assert!(port.contains("\"TV\"") && !port.contains("mqtt"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

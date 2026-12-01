@@ -35,10 +35,17 @@ pub struct Session {
     /// Unix time of a pending delayed restore; kept across restarts (rule 9).
     #[serde(default)]
     pub restore_due: Option<u64>,
+    /// The owner is a peer on MQTT: when it stays offline or disappears, the session is
+    /// restored (rule 8). Home Assistant and the web UI are not peers.
+    #[serde(default)]
+    pub peer_owner: bool,
     #[serde(skip)]
     last_cmd: Vec<(String, Instant)>,
     #[serde(skip)]
     owner_offline_since: Option<Instant>,
+    /// Being put back: a new start of the same session waits for that to finish.
+    #[serde(skip)]
+    restoring: bool,
 }
 
 #[derive(Default)]
@@ -101,23 +108,40 @@ pub async fn start(app: &Arc<App>, cmd: &Command) -> Reply {
         return Reply::new(&cmd.id, cmd.session.clone(), vec![result]);
     };
     let owner = cmd.from.clone();
-    {
+    // A restore of this session still running: start fresh after it, never mid-restore.
+    for _ in 0..300 {
+        if !app.sessions.lock().unwrap().find(&owner, &name).is_some_and(|s| s.restoring) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let peer_owner = app.peers.lock().unwrap().contains_key(&owner);
+    let need_tv = {
         let mut sessions = app.sessions.lock().unwrap();
         match sessions.find(&owner, &name) {
-            Some(s) => s.restore_due = None, // started again during the restore delay
+            Some(s) => {
+                s.restore_due = None; // started again during the restore delay
+                s.tv_was_on.is_none()
+            }
             None if cmd.action == peerlink::Action::Apply => return unknown_session(cmd),
-            None => sessions.list.push(Session {
-                owner: owner.clone(),
-                name: name.clone(),
-                held: Vec::new(),
-                tv_was_on: None,
-                restore_due: None,
-                last_cmd: Vec::new(),
-                owner_offline_since: None,
-            }),
+            None => {
+                sessions.list.push(Session {
+                    owner: owner.clone(),
+                    name: name.clone(),
+                    held: Vec::new(),
+                    tv_was_on: None,
+                    restore_due: None,
+                    peer_owner,
+                    last_cmd: Vec::new(),
+                    owner_offline_since: None,
+                    restoring: false,
+                });
+                true
+            }
         }
-    }
-    let tv_was_on = read_value(app, "tv", "power").await.map(|v| v == json!("on"));
+    };
+    // Read once per session: only its first value is kept.
+    let tv_was_on = if need_tv { read_value(app, "tv", "power").await.map(|v| v == json!("on")) } else { None };
     // Values before the first change of each field, read just before its target runs.
     let saved: Arc<Mutex<Vec<Held>>> = Arc::default();
     let results = run_targets(app, cmd, |t: &Target| {
@@ -160,6 +184,12 @@ pub async fn start(app: &Arc<App>, cmd: &Command) -> Reply {
         let model = app.model.lock().unwrap();
         let mut sessions = app.sessions.lock().unwrap();
         if let Some(s) = sessions.find(&owner, &name) {
+            // The settle window counts from the end of the commands: a long volume ramp's own
+            // reports are not someone else's change.
+            for t in &cmd.targets {
+                s.last_cmd.retain(|(d, _)| *d != t.device);
+                s.last_cmd.push((t.device.clone(), Instant::now()));
+            }
             for r in results.iter().filter(|r| r.ok && restorable(&r.field)) {
                 let set = match r.field.as_str() {
                     "volume" => model.value(&r.device, "volume").or(r.value.clone()),
@@ -257,12 +287,22 @@ fn skip_reason(
 async fn restore_session(app: &Arc<App>, owner: &str, name: &str) -> Vec<FieldResult> {
     let session = {
         let mut sessions = app.sessions.lock().unwrap();
-        let Some(i) = sessions.list.iter().position(|s| s.owner == owner && s.name == name) else { return Vec::new() };
-        let s = sessions.list.remove(i);
-        sessions.changed();
-        s
+        let Some(s) = sessions.find(owner, name).filter(|s| !s.restoring) else { return Vec::new() };
+        s.restoring = true;
+        s.clone()
     };
+    let results = restore_fields(app, owner, name, &session).await;
+    {
+        let mut sessions = app.sessions.lock().unwrap();
+        sessions.list.retain(|s| !(s.owner == owner && s.name == name));
+        sessions.changed();
+    }
     app.request_save();
+    app.emit(vec![session_event(owner, name, "restored", None, None)]);
+    results
+}
+
+async fn restore_fields(app: &Arc<App>, owner: &str, name: &str, session: &Session) -> Vec<FieldResult> {
     let mut held = session.held.clone();
     held.sort_by_key(|h| RESTORE_ORDER.iter().position(|f| *f == h.field));
     let tv_to_standby =
@@ -305,7 +345,6 @@ async fn restore_session(app: &Arc<App>, owner: &str, name: &str) -> Vec<FieldRe
         }
         results.extend(r);
     }
-    app.emit(vec![session_event(owner, name, "restored", None, None)]);
     results
 }
 
@@ -380,7 +419,7 @@ fn takeover(app: &App, e: &peerlink::Event) -> Vec<peerlink::Event> {
     let standby = e.kind == "power" && value == json!("standby");
     let mut out = Vec::new();
     let mut sessions = app.sessions.lock().unwrap();
-    for s in sessions.list.iter_mut().filter(|s| s.owner != origin) {
+    for s in sessions.list.iter_mut().filter(|s| s.owner != origin && !s.restoring) {
         // Side effects of the session's own commands on the bus are not someone else's change.
         let settling = s.last_cmd.iter().any(|(d, t)| (d == device || device == BUS) && t.elapsed() < settle);
         if settling && origin == "cec" {
@@ -416,8 +455,10 @@ async fn orphans(app: &Arc<App>) {
         sessions
             .list
             .iter_mut()
+            .filter(|s| !s.restoring)
             .filter_map(|s| {
-                let offline = peers.get(&s.owner).is_some_and(|p| !p.online);
+                // An owner whose announcement is gone (uninstalled) counts as offline too.
+                let offline = s.peer_owner && peers.get(&s.owner).is_none_or(|p| !p.online);
                 s.owner_offline_since = if offline { s.owner_offline_since.or(Some(Instant::now())) } else { None };
                 s.owner_offline_since.filter(|t| t.elapsed() >= timeout).map(|_| (s.owner.clone(), s.name.clone()))
             })
@@ -450,6 +491,8 @@ mod tests {
             ],
             tv_was_on: Some(false),
             restore_due: None,
+            peer_owner: true,
+            restoring: false,
             last_cmd: vec![
                 ("audio".into(), Instant::now() - last_cmd_ago),
                 (BUS.into(), Instant::now() - last_cmd_ago),

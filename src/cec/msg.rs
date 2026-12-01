@@ -34,13 +34,15 @@ pub const GIVE_DEVICE_POWER_STATUS: u8 = 0x8f;
 pub const REPORT_POWER_STATUS: u8 = 0x90;
 pub const GIVE_FEATURES: u8 = 0xa5;
 pub const REPORT_FEATURES: u8 = 0xa6;
-pub const INITIATE_ARC: u8 = 0xc0;
 pub const REPORT_ARC_INITIATED: u8 = 0xc1;
 pub const REPORT_ARC_TERMINATED: u8 = 0xc2;
-pub const TERMINATE_ARC: u8 = 0xc5;
+/// TV to audio system: "start (stop) sending me ARC". The board has no ARC input.
+pub const REQUEST_ARC_INITIATION: u8 = 0xc3;
+pub const REQUEST_ARC_TERMINATION: u8 = 0xc4;
 
 /// Feature Abort reason "unrecognized opcode": the only reason that removes a capability.
 pub const ABORT_UNRECOGNIZED: u8 = 0;
+pub const ABORT_REFUSED: u8 = 4;
 
 // User Control codes with operands or special use.
 pub const UC_POWER_OFF_FUNCTION: u8 = 0x6c;
@@ -60,7 +62,9 @@ pub fn kind_of(la: u8) -> &'static str {
         0 => "tv",
         1 | 2 | 9 => "recorder",
         3 | 6 | 7 | 10 => "tuner",
-        4 | 8 | 11 => "playback",
+        // 12 and 13 are the CEC 2.0 backup addresses, in practice used by a fourth and
+        // fifth playback device (streaming sticks, consoles).
+        4 | 8 | 11 | 12 | 13 => "playback",
         5 => "audio_system",
         _ => "other",
     }

@@ -2,7 +2,7 @@
 //! while the pairing window is open. When bluetooth-to-speaker runs on the same host it owns
 //! pairing, and the Pair button asks it to open its window.
 
-use crate::app::{now, App};
+use crate::app::{now, App, Level, Problem};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -77,9 +77,41 @@ pub async fn run(app: Arc<App>) {
     loop {
         if let Err(e) = session(&app).await {
             log::debug!("bluez: {e}");
+            app.set_problem(
+                Problem::new("bluetooth", Level::Info, "Pairing is not available", format!("BlueZ: {e}"))
+                    .fix(&["systemctl status bluetooth   # on the host", "# Docker: mount /run/dbus"]),
+            );
         }
         tokio::time::sleep(Duration::from_secs(10)).await;
     }
+}
+
+/// Machine id of the host, from the system bus (shared by every container that mounts
+/// /run/dbus): announced in `info.host`, so peers know who runs on the same host.
+pub async fn share_host_id(gateways: Vec<Arc<App>>) {
+    loop {
+        if let Ok(id) = async { machine_id(&Connection::system().await?).await }.await {
+            for app in &gateways {
+                *app.host_id.lock().unwrap() = id.clone();
+                app.notify();
+            }
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    }
+}
+
+async fn machine_id(conn: &Connection) -> zbus::Result<String> {
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus.Peer"),
+            "GetMachineId",
+            &(),
+        )
+        .await?;
+    reply.body().deserialize::<String>()
 }
 
 async fn session(app: &Arc<App>) -> zbus::Result<()> {
@@ -97,12 +129,14 @@ async fn session(app: &Arc<App>) -> zbus::Result<()> {
             }
         }
     };
+    let host = machine_id(&conn).await?;
     manager("RegisterAgent").await?;
+    app.clear_problem("bluetooth");
     // A restarted bluetoothd has a new bus name and has forgotten the agent.
     let owner = bluez_owner(&conn).await?;
     let mut is_default = false;
     loop {
-        let want_default = !speaker_on_this_host(app) && app.cfg().bluetooth.agent != "passive";
+        let want_default = speaker_on_this_host(app, &host).is_none() && app.cfg().bluetooth.agent != "passive";
         if want_default != is_default {
             if want_default {
                 manager("RequestDefaultAgent").await?;
@@ -119,9 +153,11 @@ async fn session(app: &Arc<App>) -> zbus::Result<()> {
         }
         tokio::select! {
             _ = app.pair_request.notified() => {
-                if !app.pairing_open() {
+                // A click from before a BlueZ restart must not open the window now.
+                let fresh = now().saturating_sub(app.pair_asked_at.load(Ordering::Relaxed)) <= 5;
+                if fresh && !app.pairing_open() {
                     // Own task: the window must not stop the checks below.
-                    tokio::spawn(pair(app.clone(), conn.clone(), is_default));
+                    tokio::spawn(pair(app.clone(), conn.clone(), is_default, host.clone()));
                 }
             }
             _ = tokio::time::sleep(Duration::from_secs(30)) => {
@@ -133,14 +169,15 @@ async fn session(app: &Arc<App>) -> zbus::Result<()> {
     }
 }
 
-/// bluetooth-to-speaker announces itself with the same IP: it shares this host's BlueZ.
-fn speaker_on_this_host(app: &App) -> bool {
-    let ip = crate::net::local_ip().map(|i| i.to_string()).unwrap_or_default();
-    app.peers.lock().unwrap().values().any(|p| {
-        p.online
-            && p.info.app == "bluetooth-to-speaker"
-            && p.info.url.split("//").nth(1).and_then(|h| h.split(':').next()) == Some(&ip)
-    })
+/// The base of a bluetooth-to-speaker on this host (same machine id): it shares this host's
+/// BlueZ and owns pairing.
+fn speaker_on_this_host(app: &App, host: &str) -> Option<String> {
+    app.peers
+        .lock()
+        .unwrap()
+        .values()
+        .find(|p| p.online && p.info.app == "bluetooth-to-speaker" && !host.is_empty() && p.info.host == host)
+        .map(|p| p.info.base.clone())
 }
 
 async fn bluez_owner(conn: &Connection) -> zbus::Result<String> {
@@ -186,16 +223,10 @@ pub async fn paired_phones() -> std::collections::HashSet<String> {
         .collect()
 }
 
-async fn pair(app: Arc<App>, conn: Connection, is_default: bool) {
+async fn pair(app: Arc<App>, conn: Connection, is_default: bool, host: String) {
     let (app, conn) = (&app, &conn);
     if !is_default {
-        let speaker = app
-            .peers
-            .lock()
-            .unwrap()
-            .values()
-            .find(|p| p.info.app == "bluetooth-to-speaker" && p.online)
-            .map(|p| p.info.base.clone());
+        let speaker = speaker_on_this_host(app, &host);
         let client = app.mqtt.lock().unwrap().clone();
         if let (Some(base), Some(client)) = (speaker, client) {
             log::info!("pairing: asking bluetooth-to-speaker to open its pairing window");
