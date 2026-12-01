@@ -42,8 +42,8 @@ curl -fsSLO https://raw.githubusercontent.com/rosenkolev/bluetooth-to-hdmi-cec/m
 docker compose up -d
 ```
 
-Open `http://<board>:8781`. Set `MQTT_HOST` in the compose file for Home Assistant and the
-link with bluetooth-to-speaker.
+Open `http://<board>:8781`. For Home Assistant and the link with bluetooth-to-speaker, set
+the MQTT broker in **Board settings**, or `MQTT_HOST` in the compose file.
 
 ### CasaOS and Docker Apps
 

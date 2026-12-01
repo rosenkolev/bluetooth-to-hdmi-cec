@@ -56,4 +56,4 @@ driver supports it).
 ## No Home Assistant entities
 
 Install the Mosquitto app and the MQTT integration, then restart this app. Outside Home
-Assistant, set `MQTT_HOST`.
+Assistant, set the broker in the web UI (**Board settings > MQTT**) or `MQTT_HOST`.

@@ -5,8 +5,12 @@ host's `/dev` is mounted there) and runs one gateway per HDMI port, each with it
 id, devices and Home Assistant entities. It waits up to a minute for the CEC driver; without
 any adapter it then stops with a message.
 
-Settings are JSON files in the data folder (`/data`). Edit the file and restart the app;
-the web UI turns ports on and off. The JSON API serves the web UI only: it refuses scripts,
+Settings are JSON files in the data folder (`/data`). Change the common ones in the web UI:
+**Board settings** (MQTT, Bluetooth, phone keys, API token, host names) and **Port
+settings** for the selected HDMI port (names, device type, audio system, polling, Home
+Assistant key buttons); the **HDMI ports** card turns ports on and off. The web UI says
+when a change needs a restart. For the rest (`quirks`, `hid.keymap`, `hid.devices`, timing),
+edit the file and restart the app. The JSON API serves the web UI only: it refuses scripts,
 Home Assistant and other web sites (see [design 3.8](design.md#38-security)). Home
 Assistant and other apps use MQTT.
 

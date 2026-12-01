@@ -29,6 +29,12 @@
   button.current { border-color: var(--accent); color: var(--accent); font-weight: 600; }
   pre { white-space: pre-wrap; margin: 6px 0 0; font-size: 13px; }
   #log { max-height: 220px; overflow: auto; font: 12px/1.4 ui-monospace, monospace; }
+  .form { display: grid; grid-template-columns: minmax(140px, 220px) 1fr; gap: 8px 12px; align-items: center; margin-bottom: 12px; }
+  .form h3 { grid-column: 1 / -1; font-size: 14px; margin: 8px 0 0; }
+  .form .hint { grid-column: 2; margin-top: -6px; font-size: 13px; }
+  .form input[type=text], .form input[type=number], .form input[type=password], .form select { width: 100%; }
+  .form input[type=checkbox] { justify-self: start; width: 18px; height: 18px; }
+  @media (max-width: 520px) { .form { grid-template-columns: 1fr; } .form .hint { grid-column: 1; } }
 </style>
 </head>
 <body>
@@ -51,15 +57,26 @@
   <section class="card"><h2>Sessions and peers</h2><div id="sessions"></div><div id="peers"></div></section>
   <section class="card"><h2>Pairing</h2><div class="row"><button onclick="boardPost('/api/pair')">Pair a phone</button><span id="pairing" class="muted"></span></div></section>
   <section class="card"><h2>Events</h2><div id="log"></div></section>
+  <section class="card"><h2>Port settings</h2>
+    <p class="muted">For the HDMI port selected above. Settings that are not here stay as they are in the port's <code>config.json</code>.</p>
+    <form id="portForm" class="form" onsubmit="saveSettings('port'); return false"></form>
+    <div class="row"><button class="primary" onclick="saveSettings('port')">Save port settings</button><span id="portSaved" class="muted"></span></div>
+  </section>
+  <section class="card"><h2>Board settings</h2>
+    <p class="muted">For every port. Settings that are not here stay as they are in <code>/data/config.json</code>.</p>
+    <form id="boardForm" class="form" onsubmit="saveSettings('board'); return false"></form>
+    <div class="row"><button class="primary" onclick="saveSettings('board')">Save board settings</button><span id="boardSaved" class="muted"></span></div>
+  </section>
 </main>
 <script>
 // Board calls are under /api; each HDMI port's calls under /cecN/api (N from 0).
 const base = location.pathname.replace(/\/$/, "");
 const PORT_ID = /^cec\d+$/;
-const BOARD = ["/api/ports", "/api/pair", "/api/config"];
+const BOARD = ["/api/ports", "/api/pair"];
 // Only ids the server listed: a crafted #hash must never become part of a URL.
 let port = "";
-const api = (p) => base + (BOARD.some((b) => p.startsWith(b)) ? "" : "/" + port) + p;
+// `board`: under /api (board settings) rather than the selected port's /cecN/api.
+const api = (p, board = BOARD.some((b) => p.startsWith(b))) => base + (board ? "" : "/" + port) + p;
 let snap = null, board = null, events = null, asked = false;
 
 // API token (http.token): asked once, kept in this browser only.
@@ -67,9 +84,9 @@ function token() {
   try { return localStorage.getItem("token") || ""; } catch (e) { return ""; }
 }
 
-async function call(path, options = {}) {
+async function call(path, options = {}, board = undefined) {
   const headers = { "Content-Type": "application/json", "X-Web-UI": "1", ...(token() ? { Authorization: "Bearer " + token() } : {}) };
-  const r = await fetch(api(path), { ...options, headers });
+  const r = await fetch(api(path, board), { ...options, headers });
   if (r.status === 401) {
     if (!asked) {
       asked = true;
@@ -84,8 +101,8 @@ async function call(path, options = {}) {
   return r;
 }
 
-async function post(path, body) {
-  const r = await call(path, { method: "POST", body: body ? JSON.stringify(body) : undefined });
+async function post(path, body, method = "POST", board = undefined) {
+  const r = await call(path, { method, body: body ? JSON.stringify(body) : undefined }, board);
   return r.headers.get("content-type")?.includes("json") ? r.json() : null;
 }
 
@@ -109,6 +126,7 @@ function pick(id) {
   };
   events.onerror = () => { if (events.readyState === EventSource.CLOSED) report(new Error("live updates stopped")); };
   load();
+  loadSettings("port");
 }
 
 async function toggle(id, enabled) {
@@ -212,6 +230,107 @@ function forget(id) {
   if (confirm("Forget this device? Its Home Assistant entities are removed.")) post(`/api/devices/${id}/forget`).then(load, report);
 }
 
+// Settings forms: [path in config.json, label, kind, options or hint]. Fields not listed
+// keep their value: the form edits the loaded settings and sends all of them back.
+const PORT_FIELDS = [
+  ["name", "Gateway name", "text"],
+  ["cec.osd_name", "Name on the TV", "text", "14 characters at most. Empty: the gateway name."],
+  ["cec.device_type", "Shows up as", "select", ["playback", "recorder", "tuner"]],
+  ["cec.audio_system", "Act as audio system", "check", "TV volume keys reach the speaker. The TV mutes its own speakers."],
+  ["cec.physical_address", "HDMI address when none", "text", "Used while the adapter has none (TV off), e.g. 2.0.0.0. Empty: from the TV."],
+  ["cec.power_poll", "Poll power of", "list", "Device ids, comma separated."],
+  ["cec.power_poll_secs", "Poll every (s)", "number"],
+  ["cec.allow_raw", "Allow raw CEC frames", "check", "For debugging."],
+  ["ha.key_buttons", "Home Assistant key buttons", "list", "Remote keys, comma separated."],
+];
+const BOARD_FIELDS = [
+  ["h3", "MQTT"],
+  ["mqtt.enabled", "Enabled", "check"],
+  ["mqtt.host", "Broker host", "text", "MQTT_HOST, MQTT_PORT, MQTT_USERNAME and MQTT_PASSWORD in the compose file win over these."],
+  ["mqtt.port", "Port", "number"],
+  ["mqtt.username", "User", "text"],
+  ["mqtt.password", "Password", "password"],
+  ["mqtt.discovery_prefix", "Discovery prefix", "text"],
+  ["h3", "Bluetooth"],
+  ["bluetooth.agent", "Pairing agent", "select", ["auto", "default", "passive", "off"]],
+  ["bluetooth.pairing_window_secs", "Pairing window (s)", "number"],
+  ["bluetooth.adapter", "Adapter", "text"],
+  ["h3", "Phone keys"],
+  ["hid.enabled", "Read phone keys", "check"],
+  ["hid.target", "Keys go to", "text", "A device id, or \"source\" for the current source."],
+  ["h3", "Web UI"],
+  ["http.token", "API token", "password", "Empty: no login. This browser keeps the new token."],
+  ["http.allowed_hosts", "Extra host names", "list", "Besides IP addresses, localhost and *.local; comma separated."],
+];
+const settings = { port: null, board: null };
+
+const getPath = (o, p) => p.split(".").reduce((v, k) => (v == null ? v : v[k]), o);
+function setPath(o, p, value) {
+  const keys = p.split(".");
+  const last = keys.pop();
+  keys.reduce((v, k) => (v[k] ??= {}), o)[last] = value;
+}
+
+function renderForm(id, fields, cfg) {
+  document.getElementById(id).innerHTML = fields.map(([path, label, kind, extra], i) => {
+    if (path === "h3") return `<h3>${esc(label)}</h3>`;
+    const v = getPath(cfg, path);
+    const fid = `${id}-${i}`;
+    let input;
+    if (kind === "check") input = `<input type="checkbox" id="${fid}" ${v ? "checked" : ""}>`;
+    else if (kind === "select") input = `<select id="${fid}">${extra.map((o) => `<option ${o === v ? "selected" : ""}>${esc(o)}</option>`).join("")}</select>`;
+    else {
+      const value = kind === "list" ? (v || []).join(", ") : v ?? "";
+      input = `<input type="${kind === "list" ? "text" : kind}" id="${fid}" value="${esc(value)}" autocomplete="off">`;
+    }
+    const hint = kind !== "select" && extra ? `<div class="hint muted">${esc(extra)}</div>` : "";
+    return `<label for="${fid}">${esc(label)}</label>${input}${hint}`;
+  }).join("");
+}
+
+function readForm(id, fields, cfg) {
+  const out = structuredClone(cfg);
+  fields.forEach(([path, , kind], i) => {
+    if (path === "h3") return;
+    const el = document.getElementById(`${id}-${i}`);
+    const value = kind === "check" ? el.checked
+      : kind === "number" ? Number(el.value)
+      : kind === "list" ? el.value.split(",").map((s) => s.trim()).filter(Boolean)
+      : el.value;
+    setPath(out, path, value);
+  });
+  return out;
+}
+
+async function loadSettings(which) {
+  const asking = port;
+  try {
+    const cfg = await (await call("/api/config", {}, which === "board")).json();
+    if (which === "port" && asking !== port) return;
+    settings[which] = cfg;
+    renderForm(which + "Form", which === "port" ? PORT_FIELDS : BOARD_FIELDS, cfg);
+  } catch (e) { report(e); }
+}
+
+async function saveSettings(which) {
+  if (!settings[which]) return;
+  const fields = which === "port" ? PORT_FIELDS : BOARD_FIELDS;
+  const cfg = readForm(which + "Form", fields, settings[which]);
+  const status = document.getElementById(which + "Saved");
+  status.textContent = "Saving...";
+  try {
+    // The board form goes to /api/config, a port's to /cecN/api/config.
+    const r = await post("/api/config", cfg, "PUT", which === "board");
+    if (!r?.ok) { status.textContent = ""; alert(r?.error || "Not saved"); return; }
+    if (which === "board" && cfg.http.token !== "********") {
+      try { cfg.http.token ? localStorage.setItem("token", cfg.http.token) : localStorage.removeItem("token"); } catch (e) {}
+    }
+    status.textContent = r.restart_needed ? "Saved. Restart the app to apply." : "Saved.";
+    loadSettings(which);
+    load();
+  } catch (e) { status.textContent = ""; report(e); }
+}
+
 document.getElementById("inputNo").innerHTML = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `<option>${n}</option>`).join("");
 // Links from other apps point at a port: /#cec1.
 window.addEventListener("hashchange", () => {
@@ -219,6 +338,7 @@ window.addEventListener("hashchange", () => {
   if (id !== port && board?.ports.some((p) => p.id === id)) pick(id);
 });
 load();
+loadSettings("board");
 setInterval(load, 10000);
 </script>
 </body>
