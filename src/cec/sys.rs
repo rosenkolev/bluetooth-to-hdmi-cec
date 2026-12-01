@@ -153,10 +153,12 @@ pub fn adapters() -> Vec<Found> {
     found
 }
 
-/// The hardware device behind `/dev/cec{n}` from sysfs, as a safe folder name.
+/// The hardware device behind `/dev/cec{n}` from sysfs, as a safe folder name: the adapter
+/// sits under it, e.g. `/sys/devices/platform/fde80000.hdmi/cec0`.
 fn port_key(n: u32) -> String {
-    let device = std::fs::canonicalize(format!("/sys/class/cec/cec{n}/device")).ok();
-    let name = device.as_ref().and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or_default();
+    let adapter = std::fs::canonicalize(format!("/sys/bus/cec/devices/cec{n}")).ok();
+    let parent = adapter.as_ref().and_then(|p| p.parent());
+    let name = parent.and_then(|p| p.file_name()).and_then(|s| s.to_str()).unwrap_or_default();
     let key: String =
         name.chars().map(|c| if c.is_ascii_alphanumeric() || ".-_".contains(c) { c } else { '_' }).collect();
     if key.is_empty() || key.starts_with('.') {
