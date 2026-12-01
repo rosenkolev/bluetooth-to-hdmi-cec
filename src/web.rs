@@ -170,23 +170,49 @@ struct Access<'a> {
     allowed_hosts: &'a [String],
     /// Running as a Home Assistant app: the ingress proxy is trusted.
     ingress: bool,
-    /// The board settings could not be read: only the ingress and the health check.
+    /// The board settings could not be read: the API answers only through the ingress.
     closed: bool,
 }
 
-/// Who may use the API (design 3.8):
+/// Header the web UI sends with every API call.
+const UI_HEADER: &str = "x-web-ui";
+
+/// Who may use the API (design 3.8). The API serves the web UI only; Home Assistant and
+/// other apps use MQTT.
+/// - Web UI only, same origin: every API call carries the `X-Web-UI` header (a browser
+///   sends a custom header to another site only after a CORS preflight, which this server
+///   never answers) and comes from the app's own page: `Sec-Fetch-Site: same-origin`, or,
+///   in browsers without it, an `Origin` equal to the host. The event stream cannot carry
+///   headers, so it needs `Sec-Fetch-Site: same-origin`. Reads are checked too.
 /// - Home Assistant ingress: only requests from the ingress proxy's address, and only when
-///   running as a Home Assistant app.
+///   running as a Home Assistant app. The web UI rules above still apply.
 /// - Host header: an IP address, `localhost`, `*.local` or `http.allowed_hosts`, so a web
 ///   page cannot reach the API by pointing its own domain at the board (DNS rebinding).
-/// - Token: when set, every API call except `GET .../api/info` (the health check) needs it, as
-///   `Authorization: Bearer` or, for the event stream, `?token=`.
-/// - Changes only from the same origin (cross-site request forgery).
+/// - Token: when set, every API call needs it, as `Authorization: Bearer` or, for the event
+///   stream, `?token=`.
 ///
 /// Ok: the Host header's IP address, if it is one.
 fn check(r: &Incoming, peer: Option<IpAddr>, a: &Access) -> Result<Option<IpAddr>, (StatusCode, &'static str)> {
     let text = |name: &str| r.headers.get(name).and_then(|v| v.to_str().ok());
-    if a.ingress && peer == Some(INGRESS_PROXY) {
+    let ingress = a.ingress && peer == Some(INGRESS_PROXY);
+    let api = r.path.contains("/api/");
+    if api {
+        let site = text("sec-fetch-site");
+        let events = r.method == Method::GET && r.path.ends_with("/api/events");
+        let from_ui = if events { site == Some("same-origin") } else { text(UI_HEADER) == Some("1") };
+        if !from_ui {
+            return Err((StatusCode::FORBIDDEN, "this API serves the web UI only; use MQTT"));
+        }
+        let same_origin = match site {
+            Some(site) => site == "same-origin",
+            // Behind ingress the page is Home Assistant's, so its Origin is not our host.
+            None => ingress || text("origin").is_none_or(|o| o.split("://").nth(1) == text("host")),
+        };
+        if !same_origin {
+            return Err((StatusCode::FORBIDDEN, "only the web UI of this app may call this API"));
+        }
+    }
+    if ingress {
         return Ok(None);
     }
     let host = text("host").map(host_name).unwrap_or_default();
@@ -198,8 +224,7 @@ fn check(r: &Incoming, peer: Option<IpAddr>, a: &Access) -> Result<Option<IpAddr
     if !known_host {
         return Err((StatusCode::FORBIDDEN, "unknown host name: add it to http.allowed_hosts"));
     }
-    let health_check = r.method == Method::GET && r.path.ends_with("/api/info");
-    if r.path.contains("/api/") && !health_check {
+    if api {
         if a.closed {
             return Err((StatusCode::SERVICE_UNAVAILABLE, "the settings file could not be read; fix it and restart"));
         }
@@ -215,18 +240,6 @@ fn check(r: &Incoming, peer: Option<IpAddr>, a: &Access) -> Result<Option<IpAddr
             if !bearer && !query {
                 return Err((StatusCode::UNAUTHORIZED, "token required"));
             }
-        }
-    }
-    if r.method != Method::GET && r.method != Method::HEAD {
-        let same_origin = match text("sec-fetch-site") {
-            Some(site) => site == "same-origin" || site == "none",
-            None => match text("origin") {
-                Some(origin) => origin.split("://").nth(1) == text("host"),
-                None => true, // not a browser (curl, scripts)
-            },
-        };
-        if !same_origin {
-            return Err((StatusCode::FORBIDDEN, "cross-site request refused"));
         }
     }
     Ok(host_ip)
@@ -415,7 +428,7 @@ mod tests {
 
     #[test]
     fn query_token_is_decoded_and_ingress_needs_the_supervisor() {
-        let h = headers(&[("host", "192.168.1.20")]);
+        let h = headers(&[("host", "192.168.1.20"), ("sec-fetch-site", "same-origin"), ("x-web-ui", "1")]);
         let r = Incoming { method: &Method::GET, path: "/cec0/api/events", query: Some("token=a%2Bb+c"), headers: &h };
         let a = Access { token: "a+b c", allowed_hosts: &[], ingress: false, closed: false };
         assert!(check(&r, None, &a).is_ok());
@@ -429,28 +442,46 @@ mod tests {
     #[test]
     fn api_access_rules() {
         let lan = [192, 168, 1, 5];
-        let ip_host = headers(&[("host", "192.168.1.20:8781")]);
+        let ui = |host: &'static str| headers(&[("host", host), ("sec-fetch-site", "same-origin"), ("x-web-ui", "1")]);
+        let ip_host = ui("192.168.1.20:8781");
         assert!(run(Method::GET, "/api/state", None, &ip_host, lan, "").is_ok());
         // DNS rebinding: a foreign host name.
-        let evil = headers(&[("host", "evil.example.com:8781")]);
-        assert_eq!(run(Method::GET, "/api/state", None, &evil, lan, ""), Err(StatusCode::FORBIDDEN));
-        assert!(run(Method::GET, "/api/state", None, &headers(&[("host", "tv.example.org")]), lan, "").is_ok());
-        // Token: header, query (event stream), and the health check without it.
+        assert_eq!(
+            run(Method::GET, "/api/state", None, &ui("evil.example.com:8781"), lan, ""),
+            Err(StatusCode::FORBIDDEN)
+        );
+        assert!(run(Method::GET, "/api/state", None, &ui("tv.example.org"), lan, "").is_ok());
+        // Token: header, or query for the event stream; the old health check is no exception.
         assert_eq!(run(Method::GET, "/api/state", None, &ip_host, lan, "hunter2"), Err(StatusCode::UNAUTHORIZED));
         assert!(run(Method::GET, "/api/events", Some("token=hunter2"), &ip_host, lan, "hunter2").is_ok());
-        assert!(run(Method::GET, "/api/info", None, &ip_host, lan, "hunter2").is_ok());
-        assert!(run(Method::GET, "/cec1/api/info", None, &ip_host, lan, "hunter2").is_ok());
-        assert_eq!(run(Method::GET, "/cec1/api/state", None, &ip_host, lan, "hunter2"), Err(StatusCode::UNAUTHORIZED));
-        let bearer = headers(&[("host", "pi.local"), ("authorization", "Bearer hunter2")]);
+        assert_eq!(run(Method::GET, "/cec1/api/info", None, &ip_host, lan, "hunter2"), Err(StatusCode::UNAUTHORIZED));
+        let bearer = headers(&[("host", "pi.local"), ("x-web-ui", "1"), ("authorization", "Bearer hunter2")]);
         assert!(run(Method::POST, "/api/cmd", None, &bearer, lan, "hunter2").is_ok());
         // A forged ingress header does not help; the ingress proxy's address does.
-        let forged = headers(&[("host", "pi.local"), ("x-ingress-path", "/x")]);
+        let forged = headers(&[("host", "pi.local"), ("x-web-ui", "1"), ("x-ingress-path", "/x")]);
         assert_eq!(run(Method::GET, "/api/state", None, &forged, lan, "hunter2"), Err(StatusCode::UNAUTHORIZED));
-        assert!(run(Method::GET, "/api/state", None, &forged, [172, 30, 32, 2], "hunter2").is_ok());
-        // Only same-origin changes.
-        let same_site = headers(&[("host", "pi.local"), ("sec-fetch-site", "same-site")]);
-        assert_eq!(run(Method::POST, "/api/pair", None, &same_site, lan, ""), Err(StatusCode::FORBIDDEN));
-        assert!(run(Method::POST, "/api/pair", None, &headers(&[("host", "[::1]:8781")]), lan, "").is_ok());
+        let ha_page = headers(&[("host", "172.30.33.1:8781"), ("x-web-ui", "1"), ("origin", "http://ha:8123")]);
+        assert!(run(Method::GET, "/api/state", None, &ha_page, [172, 30, 32, 2], "hunter2").is_ok());
+        // Web UI only: no header (scripts, Home Assistant REST) is refused, reads too.
+        for path in ["/api/info", "/cec0/api/state", "/api/pair"] {
+            let plain = headers(&[("host", "192.168.1.20:8781")]);
+            assert_eq!(run(Method::GET, path, None, &plain, lan, ""), Err(StatusCode::FORBIDDEN));
+        }
+        let no_site = headers(&[("host", "192.168.1.20:8781"), ("x-web-ui", "1")]);
+        assert_eq!(run(Method::GET, "/api/events", None, &no_site, lan, ""), Err(StatusCode::FORBIDDEN));
+        assert_eq!(run(Method::GET, "/api/ports", None, &ui("pi.local"), [172, 30, 32, 2], ""), Ok(()));
+        // Same origin only: another site, a sibling host, a typed address, a foreign Origin.
+        for site in ["cross-site", "same-site", "none"] {
+            let h = headers(&[("host", "pi.local"), ("x-web-ui", "1"), ("sec-fetch-site", site)]);
+            assert_eq!(run(Method::POST, "/api/pair", None, &h, lan, ""), Err(StatusCode::FORBIDDEN));
+            assert_eq!(run(Method::GET, "/api/state", None, &h, lan, ""), Err(StatusCode::FORBIDDEN));
+        }
+        let foreign = headers(&[("host", "pi.local"), ("x-web-ui", "1"), ("origin", "http://evil.example")]);
+        assert_eq!(run(Method::POST, "/api/pair", None, &foreign, lan, ""), Err(StatusCode::FORBIDDEN));
+        let own = headers(&[("host", "[::1]:8781"), ("x-web-ui", "1"), ("origin", "http://[::1]:8781")]);
+        assert!(run(Method::POST, "/api/pair", None, &own, lan, "").is_ok());
+        // The page itself needs nothing.
+        assert!(run(Method::GET, "/", None, &headers(&[("host", "192.168.1.20")]), lan, "hunter2").is_ok());
     }
 }
 

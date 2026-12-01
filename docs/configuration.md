@@ -5,19 +5,18 @@ host's `/dev` is mounted there) and runs one gateway per HDMI port, each with it
 id, devices and Home Assistant entities. It waits up to a minute for the CEC driver; without
 any adapter it then stops with a message.
 
-Settings are JSON files in the data folder (`/data`). Change them with the API (or edit the
-file and restart); the web UI only turns ports on and off. Most changes need a restart, and
-the API answers `restart_needed`.
+Settings are JSON files in the data folder (`/data`). Edit the file and restart the app;
+the web UI turns ports on and off. The JSON API serves the web UI only: it refuses scripts,
+Home Assistant and other web sites (see [design 3.8](design.md#38-security)). Home
+Assistant and other apps use MQTT.
 
 - `/data/config.json`: the board settings (`http`, `mqtt`, `bluetooth`, `hid`), for every
-  port. API: `GET` and `PUT /api/config`.
+  port.
 - `/data/<port>/config.json`: one HDMI port (`name`, `cec`, `ha`, `quirks`). `<port>` is
   the hardware port from sysfs, for example `fde80000.hdmi`, so a port keeps its id and
-  Home Assistant entities when the kernel numbers the adapters differently. API:
-  `GET` and `PUT /cec{N}/api/config`.
+  Home Assistant entities when the kernel numbers the adapters differently.
 
-The web UI is one page for all ports; the API of HDMI N+1 (`/dev/cecN`) is under
-`/cec{N}/api/...`. Pairing and phone keys go to the first port that is on.
+The web UI is one page for all ports. Pairing and phone keys go to the first port that is on.
 
 ## Environment
 
@@ -40,7 +39,7 @@ Environment values win over `config.json` and are never written to it.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `name` | board model and port | Gateway name |
-| `http.token` | empty | Bearer token for the API (the web UI asks for it once). Home Assistant ingress and `GET /api/info` never need it. |
+| `http.token` | empty | Bearer token for the web UI's API (the web UI asks for it once). Home Assistant ingress never needs it. |
 | `http.allowed_hosts` | `[]` | Host names the web UI may be opened with, besides IP addresses, `localhost` and `*.local` |
 | `cec.enabled` | `true` | Use this HDMI port. A port that is off is still shown in the web UI (HDMI ports), where it can be turned on again. |
 | `cec.device_type` | `playback` | How the board shows up on the bus: `playback`, `recorder` or `tuner` |

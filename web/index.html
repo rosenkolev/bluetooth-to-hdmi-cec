@@ -68,7 +68,7 @@ function token() {
 }
 
 async function call(path, options = {}) {
-  const headers = { "Content-Type": "application/json", ...(token() ? { Authorization: "Bearer " + token() } : {}) };
+  const headers = { "Content-Type": "application/json", "X-Web-UI": "1", ...(token() ? { Authorization: "Bearer " + token() } : {}) };
   const r = await fetch(api(path), { ...options, headers });
   if (r.status === 401) {
     if (!asked) {

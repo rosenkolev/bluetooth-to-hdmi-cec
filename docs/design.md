@@ -271,7 +271,7 @@ Rules:
 
 - MQTT has no sender identity, so `from` is not verified. Anyone who can publish to the broker can send commands, the same as for any MQTT device in Home Assistant. The broker's login and access lists are the real protection; the HA Mosquitto app requires a login.
 - Replies always go to `reply/<from>` under the gateway's own base, so a command cannot make the gateway publish anywhere else (for example into `homeassistant/` to create fake entities).
-- The HTTP API (section 12) has no login by default, like the speaker. `http.token` turns on a bearer token (`Authorization: Bearer`, or `?token=` for the event stream) for every call except `GET /api/info` (health check) and HA ingress. Ingress is recognized by the address of the ingress proxy (172.30.32.2), never by a header. Requests whose Host is not an IP address, `localhost`, `*.local` or listed in `http.allowed_hosts` are refused (DNS rebinding), and changes are accepted only from the same origin.
+- The HTTP API (section 12) serves the web UI only, like the speaker; Home Assistant and other apps use MQTT. Every API call, reads included, needs the `X-Web-UI: 1` header (a browser sends a custom header to another site only after a CORS preflight, which the gateway never answers) and must come from the same origin: `Sec-Fetch-Site: same-origin`, or, in browsers without that header, an `Origin` equal to the Host. The event stream cannot carry headers and needs `Sec-Fetch-Site: same-origin`. The API has no login by default. `http.token` turns on a bearer token (`Authorization: Bearer`, or `?token=` for the event stream) for every call except through HA ingress. Ingress is recognized by the address of the ingress proxy (172.30.32.2), never by a header. Requests whose Host is not an IP address, `localhost`, `*.local` or listed in `http.allowed_hosts` are refused (DNS rebinding). The health check loads the page (`/`), not the API.
 - Mounting `/dev/input` (section 13) lets the container read every input device on the host, including a keyboard. The code only opens paired phones, but the permission is wider. Leave HID off (`hid.enabled: false`) when no phone keys are needed.
 - `cec.allow_raw` (off by default) allows sending raw CEC frames over HTTP for debugging.
 
@@ -605,11 +605,11 @@ Pairing uses "Just Works" (no PIN), as in the speaker. The pairing window is the
 
 ## 12. HTTP API (gateway)
 
-For the web UI and local tools. Commands use the same JSON as MQTT. One server for the board; each HDMI port's routes are under `/cec{N}` (`/dev/cec{N}`, HDMI N+1).
+For the web UI only (3.8); it may change with any release. Commands use the same JSON as MQTT. One server for the board; each HDMI port's routes are under `/cec{N}` (`/dev/cec{N}`, HDMI N+1).
 
 | Method | Route | Purpose |
 | --- | --- | --- |
-| GET | `/api/info` | The first port's announcement; the health check |
+| GET | `/api/info` | The first port's announcement |
 | GET | `/api/ports` | Every HDMI port found at start, on or off, and the pairing window |
 | POST | `/api/ports/cec{N}/enabled` | Turn a port on or off (after a restart) |
 | GET, PUT | `/api/config` | Board settings: `http`, `mqtt`, `bluetooth`, `hid` (passwords masked) |
@@ -620,7 +620,7 @@ For the web UI and local tools. Commands use the same JSON as MQTT. One server f
 | POST | `/cec{N}/api/devices/{id}/forget`, `/cec{N}/api/devices/{id}/name` | Forget or rename a device (section 4) |
 | GET, PUT | `/cec{N}/api/config` | Port settings: `name`, `cec`, `ha`, `quirks` |
 
-Same CSRF rule as the speaker, optional `http.token` (3.8). Port 8781.
+Web UI and same origin only, as in the speaker; optional `http.token` (3.8). Port 8781.
 
 ## 13. Packaging
 
