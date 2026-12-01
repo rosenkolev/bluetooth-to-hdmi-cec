@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "bluetooth-to-hdmi-cec"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "env_logger",
