@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.2
+
+- Web UI: board settings (MQTT, Bluetooth, phone keys, API token, host names) and settings
+  for each HDMI port (names, device type, audio system, polling, Home Assistant key buttons).
+- The JSON API serves the web UI only: every call, reads too, needs the web UI's header and
+  must come from the same origin. Home Assistant and other apps use MQTT. The health check
+  loads the page.
+
 ## 0.2.1
 
 - Each HDMI port keeps its id by hardware port, not kernel number; board settings in
