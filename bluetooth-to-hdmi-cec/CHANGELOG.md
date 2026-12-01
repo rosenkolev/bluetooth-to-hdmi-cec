@@ -12,7 +12,7 @@
   board audio entities stay while the TV is off; entity ids differ per port; Unmute button.
 - Security: the web UI checks the port id from the link, the advertised address is learned
   only from accepted requests, ingress is trusted only as a Home Assistant app, the API is
-  closed when the settings cannot be read, and the device rule no longer allows `mknod`.
+  closed when the settings cannot be read, and the device rule no longer allows creating device nodes.
 - MQTT: wildcard peer topics are ignored; expired commands are dropped.
 
 ## 0.2.0
