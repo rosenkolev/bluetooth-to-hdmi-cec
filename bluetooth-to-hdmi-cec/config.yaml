@@ -22,3 +22,8 @@ panel_icon: mdi:television-classic
 panel_title: TV control
 services:
   - mqtt:want
+# Only for opening the page directly on port 8781; the sidebar page never asks for it.
+options:
+  web_password: ""
+schema:
+  web_password: password?

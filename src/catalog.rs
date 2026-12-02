@@ -434,9 +434,28 @@ impl Model {
             return Vec::new();
         }
         self.source = Some(phys);
+        self.remember_source(phys);
         let value = json!(self.source_id(phys));
         let origin = self.origin_of(BUS, "source", &value);
         vec![event(BUS, "source", value, &origin)]
+    }
+
+    /// A source without HDMI-CEC: the TV announced it (Routing Change) but no device answers
+    /// there. Kept as a source option, named after its input: "HDMI 3" or "HDMI 1.2.0.0".
+    fn remember_source(&mut self, phys: u16) {
+        let id = format!("hdmi:{}", phys_to_string(phys));
+        let known = phys == 0
+            || phys == PHYS_INVALID
+            || Some(phys) == self.board_phys()
+            || self.devices.values().any(|d| d.phys == Some(phys))
+            || self.learned.sources.iter().any(|c| c.id == id);
+        if known {
+            return;
+        }
+        let name =
+            if phys & 0x0fff == 0 { format!("HDMI {}", phys >> 12) } else { format!("HDMI {}", phys_to_string(phys)) };
+        self.learned.sources.push(Choice { id, name });
+        self.catalog_dirty = true;
     }
 
     /// Option id for a physical address: `tv`, `board` or `hdmi:x.x.x.x`.

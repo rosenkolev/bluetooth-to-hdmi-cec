@@ -202,9 +202,18 @@ pub async fn key(app: &App, to: u8, code: u8, operand: Option<u8>) -> Result<(),
 
 // ---------------------------------------------------------------- tasks
 
+/// Give up the logical addresses and close the adapter (the port is stopped).
+pub fn close(app: &App) {
+    if let Some(adapter) = app.bus.adapter.lock().unwrap().take() {
+        let _ = adapter.claim("", &[]);
+    }
+    app.bus.monitor_started.store(false, Ordering::Relaxed);
+    app.model.lock().unwrap().own_las.clear();
+}
+
 pub async fn run(app: Arc<App>) {
-    tokio::spawn(poll_power(app.clone()));
-    tokio::spawn(rescan(app.clone()));
+    app.spawn(poll_power(app.clone()));
+    app.spawn(rescan(app.clone()));
     loop {
         let device = app.device.clone();
         match open(&app, &device) {
@@ -264,7 +273,7 @@ fn open(app: &Arc<App>, device: &str) -> std::io::Result<Arc<Adapter>> {
                 format!("The {} driver cannot see messages between other devices.", caps.driver()),
             ));
         } else if !app.bus.monitor_started.swap(true, Ordering::Relaxed) {
-            tokio::spawn(monitor(app.clone(), device.to_string()));
+            app.spawn(monitor(app.clone(), device.to_string()));
         }
     }
     Ok(Arc::new(adapter))
@@ -438,7 +447,7 @@ fn update_addresses(app: &Arc<App>, adapter: &Adapter) {
             "claim",
             Level::Warning,
             "No free logical address",
-            "Every address for this device type is taken, so the board is \"unregistered\": many devices ignore it. Set cec.device_type to another type.",
+            "Every address for this device type is taken, so the board is \"unregistered\": many devices ignore it. Change \"Shows up on the TV as\" in Settings.",
         ));
     } else if primary.is_some() {
         app.clear_problem("claim");
@@ -494,8 +503,8 @@ const ADDRESS_RESCAN_GAP: Duration = Duration::from_secs(60);
 fn hpd_problem() -> Problem {
     Problem::new(
         "hpd",
-        Level::Warning,
-        "The TV is off or not connected: the board cannot send CEC",
+        Level::Info,
+        "Nothing connected, or the TV is off",
         "This adapter needs the HDMI hot-plug signal. Commands such as \"TV on\" fail until it is back.",
     )
     .fix(&[

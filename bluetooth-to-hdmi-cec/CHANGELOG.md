@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+- New web page: devices per HDMI port (tabs only with more than one port), phones, settings,
+  connections and diagnostics. Every change is saved at once.
+- One gateway name for the board; HDMI 2 and up add " HDMI N". The TV shows its first 14
+  characters (`cec.osd_name` is gone). The default is the board model, never the container id.
+- Each HDMI port has an **enabled** switch, **Report HDMI-CEC actions over MQTT** (new
+  `cec.report_events`) and **Act as the sound system**.
+- Sources without HDMI-CEC are found when the TV switches to them; "Add an input" is gone
+  (`learn_input` over MQTT stays).
+- Paired phones are listed and can be removed. Phone keys name the HDMI port they go to.
+- The web UI password is `WEB_PASSWORD` (Home Assistant: the `web_password` option);
+  `http.token` is gone. MQTT is set in the environment only; `MQTT_ENABLED=false` turns it off.
+- No restart needed: a port starts and stops on its own (disabling closes its adapter and
+  removes its Home Assistant entities); a new name or device type reopens the adapter.
+  Phone keys go to the first running port.
+- Notes are no longer shown as errors: "nothing connected", "no MQTT broker" and pairing
+  notes appear where they belong.
+- Pairing works on hosts that refuse `GetMachineId` to normal users (the id now also comes
+  from BlueZ).
+
 ## 0.3.0
 
 - MQTT is on by default. Without a broker the web UI shows "MQTT broker not found" and the

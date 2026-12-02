@@ -81,7 +81,7 @@ pub async fn run(app: Arc<App>) {
     loop {
         if let Err(e) = session(&app).await {
             log::debug!("bluez: {e}");
-            app.set_problem(
+            app.set_board_problem(
                 Problem::new("bluetooth", Level::Info, "Pairing is not available", format!("BlueZ: {e}"))
                     .fix(&["systemctl status bluetooth   # on the host", "# Docker: mount /run/dbus"]),
             );
@@ -105,17 +105,17 @@ pub async fn share_host_id(gateways: Vec<Arc<App>>) {
     }
 }
 
+/// The host's machine id: from the bus daemon, else from BlueZ (some hosts let only root ask
+/// the bus daemon; every D-Bus peer answers with the same id).
 async fn machine_id(conn: &Connection) -> zbus::Result<String> {
-    let reply = conn
-        .call_method(
-            Some("org.freedesktop.DBus"),
-            "/org/freedesktop/DBus",
-            Some("org.freedesktop.DBus.Peer"),
-            "GetMachineId",
-            &(),
-        )
-        .await?;
-    reply.body().deserialize::<String>()
+    let ask = |dest: &'static str, path: &'static str| async move {
+        let reply = conn.call_method(Some(dest), path, Some("org.freedesktop.DBus.Peer"), "GetMachineId", &()).await?;
+        reply.body().deserialize::<String>()
+    };
+    match ask("org.freedesktop.DBus", "/org/freedesktop/DBus").await {
+        Ok(id) => Ok(id),
+        Err(_) => ask("org.bluez", "/").await,
+    }
 }
 
 async fn session(app: &Arc<App>) -> zbus::Result<()> {
@@ -133,9 +133,10 @@ async fn session(app: &Arc<App>) -> zbus::Result<()> {
             }
         }
     };
-    let host = machine_id(&conn).await?;
+    // Without it the gateway cannot tell that bluetooth-to-speaker runs on this host.
+    let host = machine_id(&conn).await.unwrap_or_default();
     manager("RegisterAgent").await?;
-    app.clear_problem("bluetooth");
+    app.clear_board_problem("bluetooth");
     if let Err(e) = set_name(app, &conn).await {
         log::warn!("bluetooth name: {e}");
     }
@@ -178,13 +179,16 @@ async fn session(app: &Arc<App>) -> zbus::Result<()> {
 
 /// The base of a bluetooth-to-speaker on this host (same machine id): it shares this host's
 /// BlueZ and owns pairing.
-fn speaker_on_this_host(app: &App, host: &str) -> Option<String> {
-    app.peers
-        .lock()
-        .unwrap()
-        .values()
-        .find(|p| p.online && p.info.app == "bluetooth-to-speaker" && !host.is_empty() && p.info.host == host)
-        .map(|p| p.info.base.clone())
+/// Peers are seen through the MQTT of every running port.
+fn speaker_on_this_host(app: &Arc<App>, host: &str) -> Option<String> {
+    app.ports().iter().find_map(|port| {
+        port.peers
+            .lock()
+            .unwrap()
+            .values()
+            .find(|p| p.online && p.info.app == "bluetooth-to-speaker" && !host.is_empty() && p.info.host == host)
+            .map(|p| p.info.base.clone())
+    })
 }
 
 async fn bluez_owner(conn: &Connection) -> zbus::Result<String> {
@@ -205,9 +209,19 @@ type ManagedObjects = std::collections::HashMap<
     std::collections::HashMap<String, std::collections::HashMap<String, OwnedVariant>>,
 >;
 
-/// Bluetooth addresses (lower case) of paired phones: the only devices whose keys go to
-/// the TV (design 8.3).
-pub async fn paired_phones() -> std::collections::HashSet<String> {
+/// A paired phone, for the web UI.
+#[derive(serde::Serialize)]
+pub struct Phone {
+    /// Bluetooth address, lower case.
+    pub address: String,
+    pub name: String,
+    pub connected: bool,
+    #[serde(skip)]
+    path: String,
+}
+
+/// Paired phones: the only devices whose keys go to the TV (design 8.3).
+pub async fn phones() -> Vec<Phone> {
     let objects = async {
         let conn = Connection::system().await?;
         let reply = conn
@@ -215,19 +229,46 @@ pub async fn paired_phones() -> std::collections::HashSet<String> {
             .await?;
         reply.body().deserialize::<ManagedObjects>()
     };
-    let Ok(objects) = objects.await else { return Default::default() };
-    objects
-        .values()
-        .filter_map(|ifaces| ifaces.get("org.bluez.Device1"))
-        .filter(|d| d.get("Paired").and_then(|v| bool::try_from(v.clone()).ok()) == Some(true))
-        .filter(|d| {
-            let icon = d.get("Icon").and_then(|v| String::try_from(v.clone()).ok()).unwrap_or_default();
+    let Ok(objects) = objects.await else { return Vec::new() };
+    let text = |d: &std::collections::HashMap<String, OwnedVariant>, k: &str| {
+        d.get(k).and_then(|v| String::try_from(v.clone()).ok()).unwrap_or_default()
+    };
+    let flag = |d: &std::collections::HashMap<String, OwnedVariant>, k: &str| {
+        d.get(k).and_then(|v| bool::try_from(v.clone()).ok()) == Some(true)
+    };
+    let mut out: Vec<Phone> = objects
+        .iter()
+        .filter_map(|(path, ifaces)| Some((path, ifaces.get("org.bluez.Device1")?)))
+        .filter(|(_, d)| flag(d, "Paired"))
+        .filter(|(_, d)| {
             let class = d.get("Class").and_then(|v| u32::try_from(v.clone()).ok()).unwrap_or(0);
-            icon.starts_with("phone") || (class >> 8) & 0x1f == 2 // major device class "phone"
+            text(d, "Icon").starts_with("phone") || (class >> 8) & 0x1f == 2 // major device class "phone"
         })
-        .filter_map(|d| d.get("Address").and_then(|v| String::try_from(v.clone()).ok()))
-        .map(|a| a.to_lowercase())
-        .collect()
+        .map(|(path, d)| Phone {
+            address: text(d, "Address").to_lowercase(),
+            name: Some(text(d, "Alias")).filter(|n| !n.is_empty()).unwrap_or_else(|| text(d, "Address")),
+            connected: flag(d, "Connected"),
+            path: path.to_string(),
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// Bluetooth addresses (lower case) of paired phones.
+pub async fn paired_phones() -> std::collections::HashSet<String> {
+    phones().await.into_iter().map(|p| p.address).collect()
+}
+
+/// Remove a paired phone (BlueZ `RemoveDevice`). Also removes it from bluetooth-to-speaker: both
+/// apps use the host's adapter.
+pub async fn remove_phone(app: &App, address: &str) -> zbus::Result<bool> {
+    let Some(phone) = phones().await.into_iter().find(|p| p.address == address) else { return Ok(false) };
+    let conn = Connection::system().await?;
+    let adapter = format!("/org/bluez/{}", app.cfg().bluetooth.adapter);
+    let device = ObjectPath::try_from(phone.path.as_str())?;
+    call(&conn, &adapter, "org.bluez.Adapter1", "RemoveDevice", &(device,)).await?;
+    Ok(true)
 }
 
 async fn pair(app: Arc<App>, conn: Connection, is_default: bool, host: String) {

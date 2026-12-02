@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Gateway name shown to people. Default: board model and HDMI port.
+    /// Gateway name for the whole board: Home Assistant, other apps and (first 14 characters)
+    /// the TV's input list. HDMI 2 and up add " HDMI N". Default: `CEC_NAME`, else the board model.
     pub name: String,
     pub http: HttpConfig,
     pub cec: CecConfig,
@@ -25,7 +26,9 @@ pub struct Config {
 #[serde(default)]
 pub struct HttpConfig {
     pub port: u16,
-    /// Bearer token for the HTTP API; empty: no login (Home Assistant ingress never needs it).
+    /// Web UI password, from `WEB_PASSWORD` (or the Home Assistant app option `web_password`);
+    /// never saved. Empty: no login (Home Assistant ingress never needs it).
+    #[serde(skip)]
     pub token: String,
     /// Host names the web UI may be opened with, besides IP addresses, localhost and *.local.
     pub allowed_hosts: Vec<String>,
@@ -40,10 +43,10 @@ pub struct CecConfig {
     pub device_type: String,
     /// Physical address to use when the adapter has none (TV off), e.g. "2.0.0.0". Empty: from EDID.
     pub physical_address: String,
-    /// Name shown in the TV's input list (14 characters at most). Empty: the gateway name.
-    pub osd_name: String,
     /// Act as the audio system so TV volume keys reach consumers. The TV mutes its own speakers.
     pub audio_system: bool,
+    /// Publish events (keys, power and source changes) over MQTT. Off: only the state.
+    pub report_events: bool,
     /// Also see messages between other devices (needs CAP_NET_ADMIN and driver support).
     pub monitor_all: bool,
     /// Allow raw CEC frames over HTTP (debugging).
@@ -135,8 +138,8 @@ impl Default for CecConfig {
             enabled: true,
             device_type: "playback".into(),
             physical_address: String::new(),
-            osd_name: String::new(),
             audio_system: false,
+            report_events: true,
             monitor_all: false,
             allow_raw: false,
             power_poll_secs: 30,
@@ -206,27 +209,27 @@ impl Config {
     pub fn load_board(data_dir: &Path) -> Config {
         let mut cfg = Self::read(data_dir);
         cfg.apply_env();
+        if cfg.http.token.is_empty() {
+            cfg.http.token = ha_option(data_dir, "web_password").unwrap_or_default();
+        }
         cfg.sanitize();
+        if cfg.name.is_empty() {
+            cfg.name = env_var("CEC_NAME").unwrap_or_else(default_name);
+        }
         cfg
     }
 
-    /// Settings of the gateway on HDMI `hdmi + 1`: its own file, plus the board settings.
-    pub fn load_port(dir: &Path, hdmi: u32, board: &Config) -> Config {
+    /// Settings of the gateway on one HDMI port: its own file, plus the board settings.
+    pub fn load_port(dir: &Path, board: &Config) -> Config {
         let mut cfg = Self::read(dir);
         cfg.set_board(board);
         cfg.sanitize();
-        if cfg.name.trim().is_empty() {
-            cfg.name = match (env_var("CEC_NAME"), hdmi) {
-                (Some(name), 0) => name,
-                (Some(name), n) => format!("{name} HDMI {}", n + 1),
-                (None, n) => default_name(n),
-            };
-        }
         cfg
     }
 
     /// Take the board settings (not those of one HDMI port) from `board`.
     pub fn set_board(&mut self, board: &Config) {
+        self.name = board.name.clone();
         self.http = board.http.clone();
         self.mqtt = board.mqtt.clone();
         self.bluetooth = board.bluetooth.clone();
@@ -242,6 +245,12 @@ impl Config {
         }
         if let Some(v) = env("BT_NAME") {
             self.bluetooth.name = v;
+        }
+        if let Some(v) = env("WEB_PASSWORD") {
+            self.http.token = v;
+        }
+        if let Some(v) = env("MQTT_ENABLED") {
+            self.mqtt.enabled = !matches!(v.trim().to_lowercase().as_str(), "false" | "0" | "no" | "off");
         }
         match env("HTTP_PORT").and_then(|v| v.parse().ok()) {
             Some(p) => self.http.port = p,
@@ -277,8 +286,10 @@ impl Config {
         if env("HTTP_PORT") || env("SUPERVISOR_TOKEN") {
             out.http.port = file.http.port;
         }
-        if env("MQTT_HOST") {
+        if env("MQTT_HOST") || env("MQTT_ENABLED") {
             out.mqtt.enabled = file.mqtt.enabled;
+        }
+        if env("MQTT_HOST") {
             out.mqtt.host = file.mqtt.host.clone();
         }
         if env("MQTT_PORT") {
@@ -304,15 +315,12 @@ impl Config {
         self.cec.settle_secs = self.cec.settle_secs.clamp(1, 120);
         self.bluetooth.pairing_window_secs = self.bluetooth.pairing_window_secs.clamp(10, 600);
         self.bluetooth.name = self.bluetooth.name.trim().chars().take(248).collect();
-        self.cec.osd_name = self.cec.osd_name.chars().filter(char::is_ascii).take(14).collect();
+        self.name = self.name.trim().chars().take(60).collect();
     }
 
+    /// Name in the TV's input list: the gateway name, 14 ASCII characters at most.
     pub fn osd_name(&self) -> String {
-        if self.cec.osd_name.is_empty() {
-            self.name.chars().filter(char::is_ascii).take(14).collect()
-        } else {
-            self.cec.osd_name.clone()
-        }
+        self.name.chars().filter(char::is_ascii).take(14).collect()
     }
 
     /// Write the board settings to `/data/config.json`. Blocking. False when the file was
@@ -338,22 +346,28 @@ impl Config {
 }
 
 /// Settings of the whole board, in `/data/config.json`; the rest belongs to each HDMI port.
-const BOARD_KEYS: [&str; 4] = ["http", "mqtt", "bluetooth", "hid"];
+const BOARD_KEYS: [&str; 5] = ["name", "http", "mqtt", "bluetooth", "hid"];
 
 /// An environment variable; empty counts as unset.
 fn env_var(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
 
-/// Board model plus the HDMI port: "Raspberry Pi 4 Model B HDMI 1". `/dev/cec0` is HDMI 1.
-fn default_name(hdmi: u32) -> String {
-    let model = std::fs::read_to_string("/proc/device-tree/model")
-        .map(|s| s.trim_end_matches('\0').trim().to_string())
+/// A Home Assistant app option (`/data/options.json`); empty counts as unset.
+fn ha_option(data_dir: &Path, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(data_dir.join("options.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value.get(key)?.as_str().map(str::trim).filter(|v| !v.is_empty()).map(String::from)
+}
+
+/// The board model, "Raspberry Pi 4 Model B". Not the host name: in a container that is the
+/// container id.
+fn default_name() -> String {
+    std::fs::read_to_string("/proc/device-tree/model")
+        .map(|s| shorten_model(s.trim_end_matches('\0').trim()).to_string())
         .ok()
         .filter(|s| !s.is_empty())
-        .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|s| s.trim().to_string()))
-        .unwrap_or_else(|| "CEC gateway".into());
-    format!("{} HDMI {}", shorten_model(&model), hdmi + 1)
+        .unwrap_or_else(|| "HDMI-CEC gateway".into())
 }
 
 /// "Raspberry Pi 4 Model B Rev 1.4" -> "Raspberry Pi 4 Model B".
@@ -380,8 +394,8 @@ mod tests {
         assert!(c.save_board(&dir) && c.save_port(&dir.join("port")));
         let board = std::fs::read_to_string(dir.join("config.json")).unwrap();
         let port = std::fs::read_to_string(dir.join("port/config.json")).unwrap();
-        assert!(board.contains("\"pw\"") && !board.contains("\"TV\""));
-        assert!(port.contains("\"TV\"") && !port.contains("mqtt"));
+        assert!(board.contains("\"pw\"") && board.contains("\"TV\"") && !board.contains("audio_system"));
+        assert!(!port.contains("\"TV\"") && !port.contains("mqtt") && port.contains("audio_system"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -389,10 +403,9 @@ mod tests {
     fn sanitize_limits() {
         let mut c = Config::default();
         c.cec.device_type = "tv".into();
-        c.cec.osd_name = "a very long name for a tv".into();
+        c.name = " a very long name for a tv ".into();
         c.sanitize();
-        assert!(default_name(1).ends_with("HDMI 2"));
         assert_eq!(c.cec.device_type, "playback");
-        assert_eq!(c.cec.osd_name.len(), 14);
+        assert_eq!(c.osd_name(), "a very long na");
     }
 }

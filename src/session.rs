@@ -236,7 +236,7 @@ pub async fn end(app: &Arc<App>, cmd: &Command) -> Reply {
             sessions.changed();
             drop(sessions);
             app.request_save();
-            tokio::spawn(restore_when_due(app.clone(), cmd.from.clone(), name.clone(), due));
+            app.spawn(restore_when_due(app.clone(), cmd.from.clone(), name.clone(), due));
             return Reply::new(&cmd.id, Some(name), Vec::new());
         }
     }
@@ -386,7 +386,7 @@ pub async fn run(app: Arc<App>) {
         .filter_map(|s| s.restore_due.map(|due| (s.owner.clone(), s.name.clone(), due)))
         .collect();
     for (owner, name, due) in pending {
-        tokio::spawn(restore_when_due(app.clone(), owner, name, due));
+        app.spawn(restore_when_due(app.clone(), owner, name, due));
     }
     let mut events = app.events.subscribe();
     let mut tick = tokio::time::interval(Duration::from_secs(30));

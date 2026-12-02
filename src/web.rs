@@ -44,6 +44,8 @@ pub async fn run(gateways: Vec<Arc<App>>, main: Arc<App>, data_dir: PathBuf, unr
         .route("/api/ports/{id}/enabled", post(set_enabled))
         .route("/api/config", get(get_board_config).put(put_board_config))
         .route("/api/pair", post(pair))
+        .route("/api/phones", get(phones))
+        .route("/api/phones/{address}/remove", post(remove_phone))
         .with_state(board.clone());
     for app in gateways {
         router = router.nest(&format!("/cec{}", app.hdmi), gateway_routes(app));
@@ -81,19 +83,39 @@ async fn ports(State(board): State<Arc<Board>>) -> Json<serde_json::Value> {
         .gateways
         .iter()
         .map(|app| {
-            let cfg = app.cfg();
+            // The tab names the port after its TV, else after another device on it.
+            let tv = {
+                let model = app.model.lock().unwrap();
+                let other = model.devices.values().find(|d| d.id != crate::catalog::BOARD_AUDIO);
+                model.devices.get("tv").or(other).map(|d| d.name().to_string())
+            };
             json!({
                 "id": format!("cec{}", app.hdmi),
                 "hdmi": app.hdmi + 1,
                 "device": app.device,
-                "name": cfg.name,
-                "enabled": cfg.cec.enabled,
+                "name": app.name(),
+                "enabled": app.cfg().cec.enabled,
+                "started": app.running(),
                 "up": app.bus.is_up(),
+                "tv": tv,
             })
         })
         .collect();
-    let pairing = board.main.pairing_until.load(std::sync::atomic::Ordering::Relaxed);
-    Json(json!({ "ports": ports, "pairing_secs_left": pairing.saturating_sub(crate::app::now()) }))
+    let main = &board.main;
+    let cfg = main.cfg();
+    let pairing = main.pairing_until.load(std::sync::atomic::Ordering::Relaxed);
+    Json(json!({
+        "name": cfg.name,
+        "version": crate::VERSION,
+        "ports": ports,
+        "pairing_secs_left": pairing.saturating_sub(crate::app::now()),
+        "keys_port": main.keys_port().hdmi + 1,
+        "mqtt": { "enabled": cfg.mqtt.enabled, "broker": main.mqtt_broker.lock().unwrap().clone() },
+        "bluetooth_adapter": cfg.bluetooth.adapter,
+        "bt_name_env": std::env::var("BT_NAME").is_ok_and(|v| !v.trim().is_empty()),
+        "password": !cfg.http.token.is_empty(),
+        "peers": main.peers.lock().unwrap().values().cloned().collect::<Vec<_>>(),
+    }))
 }
 
 #[derive(Deserialize)]
@@ -101,18 +123,24 @@ struct EnabledReq {
     enabled: bool,
 }
 
-/// Turn an HDMI port (`cecN`) on or off. Takes effect after a restart.
+/// Enable or disable an HDMI port (`cecN`): its adapter opens or closes at once.
 async fn set_enabled(State(board): State<Arc<Board>>, Path(id): Path<String>, Json(req): Json<EnabledReq>) -> Response {
     let Some(app) = board.gateways.iter().find(|a| format!("cec{}", a.hdmi) == id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let old = app.cfg();
     if old.cec.enabled == req.enabled {
-        return Json(json!({ "ok": true, "restart_needed": false })).into_response();
+        return ok();
     }
     let mut new = (*old).clone();
     new.cec.enabled = req.enabled;
-    save_port(app, new).await
+    let reply = save_port(app, new).await;
+    if req.enabled {
+        app.start();
+    } else {
+        app.stop(true);
+    }
+    reply
 }
 
 /// Store a port's new settings and write them; refused when its file was unreadable.
@@ -120,7 +148,11 @@ async fn save_port(app: &Arc<App>, new: Config) -> Response {
     if new.unreadable {
         return refused("The settings file could not be read at start; fix it and restart");
     }
-    let restart_needed = serde_json::to_value(&new.cec).ok() != serde_json::to_value(&app.cfg().cec).ok();
+    // Reporting events applies at once; the other CEC settings when the adapter opens.
+    let cec = |c: &crate::config::CecConfig| {
+        serde_json::to_value(crate::config::CecConfig { report_events: true, enabled: true, ..c.clone() }).ok()
+    };
+    let reopen = cec(&new.cec) != cec(&app.cfg().cec);
     app.set_cfg(new);
     let writer = app.clone();
     if !tokio::task::spawn_blocking(move || writer.save_config()).await.unwrap_or(false) {
@@ -128,7 +160,14 @@ async fn save_port(app: &Arc<App>, new: Config) -> Response {
     }
     app.model.lock().unwrap().catalog_dirty = true; // names, key buttons
     app.emit(Vec::new());
-    Json(json!({ "ok": true, "restart_needed": restart_needed })).into_response()
+    if reopen {
+        app.reopen();
+    }
+    ok()
+}
+
+fn ok() -> Response {
+    Json(json!({ "ok": true })).into_response()
 }
 
 fn refused(error: &str) -> Response {
@@ -331,10 +370,8 @@ async fn rename(State(app): State<Arc<App>>, Path(id): Path<String>, Json(req): 
 /// Settings with the secrets masked.
 fn masked(cfg: &Config) -> Config {
     let mut cfg = cfg.clone();
-    for secret in [&mut cfg.mqtt.password, &mut cfg.http.token] {
-        if !secret.is_empty() {
-            *secret = MASK.into();
-        }
+    if !cfg.mqtt.password.is_empty() {
+        cfg.mqtt.password = MASK.into();
     }
     cfg
 }
@@ -360,30 +397,26 @@ async fn get_board_config(State(board): State<Arc<Board>>) -> Json<Config> {
     Json(masked(&board.main.cfg()))
 }
 
-/// The board settings (`http`, `mqtt`, `bluetooth`, `hid`) for every port.
+/// The board settings the web UI changes: the name, the Bluetooth name, phone keys and the
+/// device type (stored in every port). MQTT, HTTP and the adapter come from the environment
+/// or the file.
 async fn put_board_config(State(board): State<Arc<Board>>, Json(mut new): Json<Config>) -> Response {
     if board.unreadable {
         return refused("The settings file could not be read at start; fix it and restart");
     }
     new.sanitize();
     let old = board.main.cfg();
-    if new.mqtt.password == MASK {
-        // The stored password goes only to the broker it was entered for.
-        let same_broker =
-            (&new.mqtt.host, new.mqtt.port, &new.mqtt.username) == (&old.mqtt.host, old.mqtt.port, &old.mqtt.username);
-        if !same_broker {
-            return refused("Enter the MQTT password again for the new broker");
-        }
-        new.mqtt.password = old.mqtt.password.clone();
+    if new.name.is_empty() {
+        new.name = old.name.clone();
     }
-    if new.http.token == MASK {
-        new.http.token = old.http.token.clone();
-    }
-    // Deployment setting: the health check, the published port and ingress use the start-up port.
-    new.http.port = old.http.port;
-    let restart_needed = serde_json::to_value(&new.mqtt).ok() != serde_json::to_value(&old.mqtt).ok()
-        || new.bluetooth.adapter != old.bluetooth.adapter
-        || new.hid.enabled != old.hid.enabled;
+    new.http = old.http.clone();
+    new.mqtt = old.mqtt.clone();
+    new.bluetooth.adapter = old.bluetooth.adapter.clone();
+    new.bluetooth.agent = old.bluetooth.agent.clone();
+    new.bluetooth.pairing_window_secs = old.bluetooth.pairing_window_secs;
+    let device_type = new.cec.device_type.clone();
+    // The name on the TV and the device type are claimed when the adapter opens.
+    let reopen = new.osd_name() != old.osd_name() || device_type != old.cec.device_type;
     let mut file = (*old).clone();
     file.set_board(&new);
     let dir = board.data_dir.clone();
@@ -393,8 +426,15 @@ async fn put_board_config(State(board): State<Arc<Board>>, Json(mut new): Json<C
     for app in &board.gateways {
         let mut cfg = (*app.cfg()).clone();
         cfg.set_board(&new);
+        cfg.cec.device_type = device_type.clone();
         app.set_cfg(cfg);
+        let writer = app.clone();
+        let _ = tokio::task::spawn_blocking(move || writer.save_config()).await;
+        app.model.lock().unwrap().catalog_dirty = true; // the name in Home Assistant
         app.notify();
+        if reopen {
+            app.reopen();
+        }
     }
     if new.bluetooth.name != old.bluetooth.name {
         let app = board.main.clone();
@@ -406,7 +446,19 @@ async fn put_board_config(State(board): State<Arc<Board>>, Json(mut new): Json<C
             }
         });
     }
-    Json(json!({ "ok": true, "restart_needed": restart_needed })).into_response()
+    ok()
+}
+
+async fn phones() -> Json<Vec<crate::bluez::Phone>> {
+    Json(crate::bluez::phones().await)
+}
+
+async fn remove_phone(State(board): State<Arc<Board>>, Path(address): Path<String>) -> Response {
+    match crate::bluez::remove_phone(&board.main, &address.to_lowercase()).await {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => refused(&format!("Bluetooth: {e}")),
+    }
 }
 
 async fn pair(State(board): State<Arc<Board>>) -> StatusCode {

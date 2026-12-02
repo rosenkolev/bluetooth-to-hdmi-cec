@@ -67,8 +67,8 @@ pub async fn run(app: Arc<App>) {
     let Some(mqtt) = broker(&app).await else { return };
     let (client, mut eventloop) = connect(&app, &mqtt);
     *app.mqtt.lock().unwrap() = Some(client.clone());
-    tokio::spawn(publisher(app.clone(), client.clone()));
-    tokio::spawn(event_publisher(app.clone(), client.clone()));
+    app.spawn(publisher(app.clone(), client.clone()));
+    app.spawn(event_publisher(app.clone(), client.clone()));
 
     let mut repeats = RepeatFilter::new(Duration::from_secs(60));
     loop {
@@ -76,9 +76,11 @@ pub async fn run(app: Arc<App>) {
             Ok(Event::Incoming(Packet::ConnAck(_))) => {
                 log::info!("mqtt connected to {}:{}", mqtt.host, mqtt.port);
                 app.clear_problem("mqtt");
+                *app.mqtt_broker.lock().unwrap() = Some(format!("{}:{}", mqtt.host, mqtt.port));
                 // Own task: publishing waits for room in the queue that only this loop empties.
                 let (app, client, prefix) = (app.clone(), client.clone(), mqtt.discovery_prefix.clone());
-                tokio::spawn(async move { announce(&app, &client, &prefix).await });
+                let task = app.clone();
+                task.spawn(async move { announce(&app, &client, &prefix).await });
             }
             Ok(Event::Incoming(Packet::Publish(p))) => {
                 on_publish(&app, &client, &mut repeats, &p.topic, &p.payload, p.retain);
@@ -86,6 +88,7 @@ pub async fn run(app: Arc<App>) {
             Ok(_) => {}
             Err(e) => {
                 log::debug!("mqtt: {e}");
+                *app.mqtt_broker.lock().unwrap() = None;
                 let auth = matches!(
                     &e,
                     rumqttc::ConnectionError::ConnectionRefused(
@@ -94,19 +97,9 @@ pub async fn run(app: Arc<App>) {
                 );
                 // MQTT is on by default: no broker is a normal setup, not an error.
                 let (level, title, fix, wait) = if auth {
-                    (
-                        Level::Warning,
-                        "MQTT broker refuses the login",
-                        "# web UI: Board settings > MQTT: check the user and password",
-                        5,
-                    )
+                    (Level::Warning, "MQTT broker refuses the login", "# check MQTT_USERNAME and MQTT_PASSWORD", 5)
                 } else {
-                    (
-                        Level::Info,
-                        "MQTT broker not found",
-                        "# web UI: Board settings > MQTT: set the broker host and port, or turn MQTT off",
-                        30,
-                    )
+                    (Level::Info, "MQTT broker not found", "# set MQTT_HOST and MQTT_PORT, or MQTT_ENABLED=false", 30)
                 };
                 app.set_problem(
                     Problem::new(
@@ -377,6 +370,9 @@ async fn event_publisher(app: Arc<App>, client: AsyncClient) {
             }
             Err(_) => return,
         };
+        if !app.cfg().cec.report_events {
+            continue;
+        }
         let text = serde_json::to_string(&e).unwrap_or_default();
         let _ = client.publish(format!("{}/event", app.base), QoS::AtLeastOnce, false, text).await;
         if let (Some(device), Some(key)) = (&e.device, &e.key) {
@@ -402,7 +398,8 @@ async fn publish_catalog(app: &App, client: &AsyncClient, force: bool) {
     let catalog = app.model.lock().unwrap().catalog();
     let text = serde_json::to_string(&catalog).unwrap_or_default();
     let cfg = app.cfg();
-    let key = format!("{text}|{}|{}|{:?}|{}", cfg.name, app.info().url, cfg.ha.key_buttons, cfg.mqtt.discovery_prefix);
+    let key =
+        format!("{text}|{}|{}|{:?}|{}", app.name(), app.info().url, cfg.ha.key_buttons, cfg.mqtt.discovery_prefix);
     if !force && app.published.lock().unwrap().key == key {
         return;
     }
@@ -438,11 +435,11 @@ pub async fn forget(app: &App, device: &peerlink::Device) {
 /// so entity ids and automations survive restarts and unplugged devices (design section 4).
 fn discovery(app: &App, catalog: &peerlink::Devices, prefix: &str, key_buttons: &[String]) -> Vec<(String, Value)> {
     let (node, base) = (&app.node, &app.base);
-    let cfg = app.cfg();
     let state = format!("{base}/state");
+    let gateway_name = app.name();
     let gateway = json!({
         "identifiers": [node],
-        "name": cfg.name,
+        "name": gateway_name,
         "manufacturer": "bluetooth-to-hdmi-cec",
         "model": "HDMI-CEC gateway",
         "sw_version": crate::VERSION,
@@ -472,7 +469,7 @@ fn discovery(app: &App, catalog: &peerlink::Devices, prefix: &str, key_buttons: 
         };
         // Entity ids from names: the bus is named after the gateway, and devices on HDMI 2 and
         // up get the port, so two ports that see the same TV never ask for the same id.
-        let label = if d.id == BUS { cfg.name.as_str() } else { d.name.as_str() };
+        let label = if d.id == BUS { gateway_name.as_str() } else { d.name.as_str() };
         let label = if slug(label).is_empty() { d.id.as_str() } else { label };
         let port = if app.hdmi > 0 && d.id != BUS { format!("hdmi{}_", app.hdmi + 1) } else { String::new() };
         let mut entity = |component: &str, cap: &str, name: &str, extra: Value| {

@@ -46,14 +46,9 @@ fn main() {
     // Bluetooth, phone keys); each port has a folder named after its hardware port.
     let dirs: Vec<PathBuf> = adapters.iter().map(|a| data_dir.join(&a.key)).collect();
     // Before any thread starts: become a normal user when that is safe.
-    let enabled: Vec<String> = adapters
-        .iter()
-        .zip(&dirs)
-        .filter(|(_, dir)| config::Config::peek(dir).cec.enabled)
-        .map(|(a, _)| a.path.clone())
-        .collect();
+    let paths: Vec<String> = adapters.iter().map(|a| a.path.clone()).collect();
     let peek = config::Config::peek(&data_dir);
-    let root_reason = privilege::drop_root(&data_dir, peek.http.port, &enabled);
+    let root_reason = privilege::drop_root(&data_dir, peek.http.port, &paths);
 
     let board = config::Config::load_board(&data_dir);
     board.save_board(&data_dir);
@@ -64,10 +59,10 @@ fn main() {
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 log::error!("cannot create {}: {e}", dir.display());
             }
-            let cfg = config::Config::load_port(&dir, a.number, &board);
+            let cfg = config::Config::load_port(&dir, &board);
             cfg.save_port(&dir);
-            let state = if cfg.cec.enabled { "on" } else { "turned off (cec.enabled)" };
-            log::info!("HDMI {}: {} ({}), \"{}\", {state}", a.number + 1, a.path, a.key, cfg.name);
+            let state = if cfg.cec.enabled { "on" } else { "disabled (cec.enabled)" };
+            log::info!("HDMI {}: {} ({}), {state}", a.number + 1, a.path, a.key);
             (a, dir, cfg)
         })
         .collect();
@@ -80,22 +75,19 @@ fn main() {
             if let Some(reason) = &root_reason {
                 app.set_problem(app::Problem::new("root", app::Level::Info, "Runs as root", reason.clone()));
             }
+            let _ = app.board.set(gateways.clone());
             tokio::spawn(app.clone().run_saver());
             if app.cfg().cec.enabled {
-                tokio::spawn(cec::bus::run(app.clone()));
-                tokio::spawn(session::run(app.clone()));
-                tokio::spawn(mqtt::run(app.clone()));
+                app.start();
             } else {
                 // Remove what an earlier run left on the broker for this port.
                 tokio::spawn(mqtt::retire(app.clone()));
             }
         }
-        // Phone keys and pairing belong to the board: the first port that is on handles them.
-        let main = gateways.iter().find(|a| a.cfg().cec.enabled).unwrap_or(&gateways[0]).clone();
-        if main.cfg().cec.enabled {
-            tokio::spawn(hid::run(main.clone()));
-            tokio::spawn(bluez::run(main.clone()));
-        }
+        // Pairing and phone keys belong to the board; keys go to the first running port.
+        let main = gateways[0].clone();
+        tokio::spawn(hid::run(main.clone()));
+        tokio::spawn(bluez::run(main.clone()));
         tokio::spawn(bluez::share_host_id(gateways.clone()));
         tokio::spawn(web::run(gateways.clone(), main, data_dir, board.unreadable));
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");

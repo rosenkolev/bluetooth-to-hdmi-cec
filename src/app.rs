@@ -81,6 +81,12 @@ pub struct App {
     flushing: Mutex<()>,
     /// Publishes to MQTT from outside the MQTT task (pairing through the speaker).
     pub mqtt: Mutex<Option<rumqttc::AsyncClient>>,
+    /// The broker ("host:port") while connected.
+    pub mqtt_broker: Mutex<Option<String>>,
+    /// The port's tasks (CEC, sessions, MQTT and theirs): stopped when it is disabled.
+    tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    /// Every port's gateway, set once the web server starts.
+    pub board: std::sync::OnceLock<Vec<Arc<App>>>,
     pub published: Mutex<crate::mqtt::Published>,
 }
 
@@ -118,11 +124,105 @@ impl App {
             save_requested: Notify::new(),
             flushing: Mutex::new(()),
             mqtt: Mutex::new(None),
+            mqtt_broker: Mutex::new(None),
+            tasks: Mutex::new(Vec::new()),
+            board: std::sync::OnceLock::new(),
             published: Mutex::default(),
             hdmi,
             device,
             data_dir,
         })
+    }
+
+    /// Run a task of this port: it stops with the port.
+    pub fn spawn<F>(&self, task: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let handle = tokio::spawn(task).abort_handle();
+        let mut tasks = self.tasks.lock().unwrap();
+        tasks.retain(|t| !t.is_finished());
+        tasks.push(handle);
+    }
+
+    /// The port's tasks run.
+    pub fn running(&self) -> bool {
+        self.tasks.lock().unwrap().iter().any(|t| !t.is_finished())
+    }
+
+    /// Open the adapter and start the port: CEC, sessions and MQTT.
+    pub fn start(self: &Arc<Self>) {
+        if self.running() {
+            return;
+        }
+        {
+            let mut model = self.model.lock().unwrap();
+            if self.cfg().cec.audio_system {
+                model.devices.entry(crate::catalog::BOARD_AUDIO.into()).or_insert_with(crate::catalog::board_audio);
+            } else {
+                model.devices.remove(crate::catalog::BOARD_AUDIO);
+            }
+            model.catalog_dirty = true;
+        }
+        log::info!("HDMI {}: started", self.hdmi + 1);
+        self.spawn(crate::cec::bus::run(self.clone()));
+        self.spawn(crate::session::run(self.clone()));
+        self.spawn(crate::mqtt::run(self.clone()));
+    }
+
+    /// Stop the port and close its adapter. `retire`: also remove its Home Assistant entities
+    /// and announcement from the broker (the port is disabled).
+    pub fn stop(self: &Arc<Self>, retire: bool) {
+        for task in self.tasks.lock().unwrap().drain(..) {
+            task.abort();
+        }
+        crate::cec::bus::close(self);
+        *self.mqtt.lock().unwrap() = None;
+        *self.mqtt_broker.lock().unwrap() = None;
+        self.problems.lock().unwrap().retain(|p| p.id == "root" || p.id == "bluetooth" || p.id == "hid");
+        log::info!("HDMI {}: stopped", self.hdmi + 1);
+        if retire {
+            tokio::spawn(crate::mqtt::retire(self.clone()));
+        }
+        self.notify();
+    }
+
+    /// Apply settings that are read when the adapter opens (name on the TV, device type).
+    pub fn reopen(self: &Arc<Self>) {
+        if self.running() {
+            self.stop(false);
+            self.start();
+        }
+    }
+
+    /// Every port's gateway.
+    pub fn ports(self: &Arc<Self>) -> Vec<Arc<App>> {
+        self.board.get().cloned().unwrap_or_else(|| vec![self.clone()])
+    }
+
+    /// The port that gets phone keys: the first one running.
+    pub fn keys_port(self: &Arc<Self>) -> Arc<App> {
+        let ports = self.ports();
+        ports.iter().find(|a| a.running()).unwrap_or(&ports[0]).clone()
+    }
+
+    /// A problem of the board (Bluetooth, phone keys): shown on every port.
+    pub fn set_board_problem(self: &Arc<Self>, p: Problem) {
+        self.ports().iter().for_each(|a| a.set_problem(p.clone()));
+    }
+
+    pub fn clear_board_problem(self: &Arc<Self>, id: &str) {
+        self.ports().iter().for_each(|a| a.clear_problem(id));
+    }
+
+    /// This port's name: the gateway name, plus " HDMI N" from HDMI 2 on.
+    pub fn name(&self) -> String {
+        let name = self.cfg().name.clone();
+        if self.hdmi == 0 {
+            name
+        } else {
+            format!("{name} HDMI {}", self.hdmi + 1)
+        }
     }
 
     pub fn cfg(&self) -> Arc<Config> {
@@ -213,7 +313,7 @@ impl App {
             role: peerlink::Role::Gateway,
             node: self.node.clone(),
             base: self.base.clone(),
-            name: cfg.name.clone(),
+            name: self.name(),
             version: crate::VERSION.into(),
             peer_api: peerlink::PEER_API,
             url,

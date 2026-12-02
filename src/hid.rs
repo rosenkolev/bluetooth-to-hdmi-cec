@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 const RECHECK: Duration = Duration::from_secs(60);
 
 pub async fn run(app: Arc<App>) {
-    if !app.cfg().hid.enabled {
-        return;
+    while !app.cfg().hid.enabled {
+        tokio::time::sleep(Duration::from_secs(3)).await;
     }
     if std::fs::read_dir("/dev/input").is_err() {
         let problem = if std::env::var("SUPERVISOR_TOKEN").is_ok() {
@@ -23,13 +23,17 @@ pub async fn run(app: Arc<App>) {
             Problem::new("hid", Level::Info, "Phone keys are off", "/dev/input is not available in the container.")
                 .fix(&["# Docker: mount /dev/input read-only", "# or set hid.enabled to false"])
         };
-        return app.set_problem(problem);
+        return app.set_board_problem(problem);
     }
     let open: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
     // Devices that are not paired phones (a keyboard, the TV's own remote input): checked
     // again only now and then, so BlueZ is not asked every few seconds.
     let mut rejected: HashMap<PathBuf, Instant> = HashMap::new();
     loop {
+        if !app.cfg().hid.enabled {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            continue;
+        }
         rejected.retain(|_, at| at.elapsed() < RECHECK);
         let candidates: Vec<(PathBuf, evdev::Device)> = evdev::enumerate()
             .filter(|(path, d)| {
@@ -85,8 +89,12 @@ fn wanted(app: &App, device: &evdev::Device, phones: &HashSet<String>) -> bool {
 
 async fn read(app: &Arc<App>, mut stream: evdev::EventStream) {
     while let Ok(ev) = stream.next_event().await {
+        if !app.cfg().hid.enabled {
+            return; // phone keys turned off: let the device go
+        }
         // Presses only: the TV repeats a held key itself.
         if let EventSummary::Key(_, code, 1) = ev.destructure() {
+            let app = &app.keys_port();
             if let Some(target) = target_for(app, code) {
                 let mut cmd = Command::new(format!("hid-{}", crate::app::now_millis()), "phone", Action::Apply);
                 cmd.targets.push(target);

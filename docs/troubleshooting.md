@@ -57,5 +57,5 @@ driver supports it).
 
 MQTT is on by default. "MQTT broker not found" means no broker answers. Install the
 Mosquitto app and the MQTT integration, then restart this app. Outside Home Assistant, set
-the broker in the web UI (**Board settings > MQTT**) or `MQTT_HOST`. Without Home Assistant
-or bluetooth-to-speaker, turn **Use MQTT** off.
+the broker with `MQTT_HOST` (and `MQTT_PORT`, `MQTT_USERNAME`, `MQTT_PASSWORD`). Without Home
+Assistant or bluetooth-to-speaker, set `MQTT_ENABLED=false`.

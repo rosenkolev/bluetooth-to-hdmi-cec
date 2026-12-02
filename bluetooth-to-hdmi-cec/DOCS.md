@@ -20,7 +20,7 @@ on the HDMI bus: power changes, input changes and remote control keys.
 
 ## Phone keys
 
-Pair the phone with **Pair a phone** and use a "Bluetooth keyboard and mouse" app on it.
+Pair the phone with **Pair new phone** and use a "Bluetooth keyboard and mouse" app on it.
 Arrows, OK, back and the media keys reach the TV.
 
 The Supervisor gives Home Assistant apps no access to input devices, so phone keys work

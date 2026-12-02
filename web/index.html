@@ -5,91 +5,90 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>HDMI-CEC gateway</title>
 <style>
-  :root { --bg: #f6f7f9; --card: #fff; --text: #1c2024; --muted: #60646c; --line: #e0e1e6; --accent: #0d74ce; --bad: #ce2c31; --ok: #2b9a66; }
+  :root { --bg: #f6f7f9; --card: #fff; --text: #1c2024; --muted: #60646c; --line: #e0e1e6; --accent: #0d74ce; --ok: #2b9a66; --warn: #ab6400; }
   @media (prefers-color-scheme: dark) {
-    :root { --bg: #111113; --card: #18191b; --text: #edeef0; --muted: #a0a3a9; --line: #2e3135; --accent: #70b8ff; --bad: #ff9592; --ok: #3dd68c; }
+    :root { --bg: #111113; --card: #18191b; --text: #edeef0; --muted: #a0a3a9; --line: #2e3135; --accent: #70b8ff; --ok: #3dd68c; --warn: #ffca16; }
   }
   * { box-sizing: border-box; }
-  body { margin: 0; font: 15px/1.45 system-ui, sans-serif; background: var(--bg); color: var(--text); }
-  main { max-width: 900px; margin: 0 auto; padding: 16px; }
-  h1 { font-size: 20px; margin: 4px 0 2px; }
-  h2 { font-size: 15px; margin: 0 0 10px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+  body { margin: 0; font: 15px/1.5 system-ui, sans-serif; background: var(--bg); color: var(--text); }
+  main { max-width: 760px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 22px; margin: 8px 0 0; }
+  h2 { font-size: 17px; margin: 0; }
+  h3 { font-size: 15px; margin: 16px 0 4px; }
+  p { margin: 0 0 10px; }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin: 12px 0; }
-  .muted { color: var(--muted); }
-  .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-  .dev { border-top: 1px solid var(--line); padding: 10px 0; }
-  .dev:first-of-type { border-top: 0; }
+  .warn { border-color: var(--warn); }
+  .muted, small { color: var(--muted); }
+  small { display: block; font-size: 13px; }
+  .row { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; }
+  .head { justify-content: space-between; margin-bottom: 8px; }
+  .item { border-top: 1px solid var(--line); padding: 10px 0; justify-content: space-between; }
+  .item { align-items: flex-end; }
+  .item > div:first-child { flex: 1 1 200px; }
+  .item .row button, .item .row select { padding: 2px 8px; font-size: 13px; }
+  .on { color: var(--ok); }
   button, select, input { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; }
   button { cursor: pointer; }
-  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
-  .badge { font-size: 12px; padding: 1px 7px; border-radius: 99px; border: 1px solid var(--line); }
-  .on { color: var(--ok); border-color: var(--ok); }
-  .off { color: var(--muted); }
-  .problem { border-left: 4px solid var(--bad); }
-  button.current { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  button[aria-selected=true] { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .form { display: grid; grid-template-columns: minmax(140px, 200px) 1fr; gap: 4px 12px; align-items: start; }
+  .form > label { padding-top: 6px; }
+  .form input, .form select { width: 100%; }
+  .switch { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0; cursor: pointer; }
+  .switch input { appearance: none; flex: none; width: 36px; height: 20px; padding: 0; margin-top: 2px; border-radius: 10px; background: var(--line); position: relative; cursor: pointer; }
+  .switch input::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; }
+  .switch input:checked { background: var(--accent); border-color: var(--accent); }
+  .switch input:checked::after { left: 18px; }
+  details > summary { cursor: pointer; font-weight: 600; font-size: 17px; }
+  dl { display: grid; grid-template-columns: minmax(140px, 200px) 1fr; gap: 4px 12px; margin: 10px 0 0; }
+  dt { color: var(--muted); } dd { margin: 0; }
   pre { white-space: pre-wrap; margin: 6px 0 0; font-size: 13px; }
   #log { max-height: 220px; overflow: auto; font: 12px/1.4 ui-monospace, monospace; }
-  .form { display: grid; grid-template-columns: minmax(140px, 220px) 1fr; gap: 8px 12px; align-items: center; margin-bottom: 12px; }
-  .form h3 { grid-column: 1 / -1; font-size: 14px; margin: 8px 0 0; }
-  .form .hint { grid-column: 2; margin-top: -6px; font-size: 13px; }
-  .form input[type=text], .form input[type=number], .form input[type=password], .form select { width: 100%; }
-  .form input[type=checkbox] { justify-self: start; width: 18px; height: 18px; }
-  .form .row label { display: flex; gap: 6px; align-items: center; }
-  @media (max-width: 520px) { .form { grid-template-columns: 1fr; } .form .hint { grid-column: 1; } }
-  details > summary { cursor: pointer; color: var(--accent); margin: 4px 0 10px; }
-  details.card > summary { color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; font-size: 15px; margin: 0; }
-  details.card[open] > summary { margin-bottom: 10px; }
-  h3 { font-size: 14px; margin: 12px 0 4px; }
-  ol { margin: 4px 0 10px; padding-left: 22px; }
-  p { margin: 0 0 10px; }
+  @media (max-width: 520px) { .form, dl { grid-template-columns: 1fr; } }
   [hidden] { display: none !important; }
 </style>
 </head>
 <body>
 <main>
   <h1 id="name">HDMI-CEC gateway</h1>
-  <div class="muted" id="sub"></div>
+  <p class="muted" id="sub"></p>
+  <form id="login" class="card" hidden onsubmit="login(event)">
+    <h2>Password</h2><p class="muted">This page needs the password set with WEB_PASSWORD.</p>
+    <div class="row"><input type="password" id="password" autocomplete="current-password"><button>Open</button></div>
+  </form>
+  <p id="status" class="card" hidden></p>
   <div id="problems"></div>
-  <section class="card"><h2>HDMI ports</h2><div id="ports"></div></section>
-  <section class="card"><h2>Devices</h2><div id="devices">Loading...</div></section>
-  <section class="card"><h2>Add an input</h2>
-    <p class="muted">Most devices show up by themselves. Add an input only when it is missing from the source list:
-      a device without HDMI-CEC, or an analog or optical input of the receiver. Then Home Assistant and
-      bluetooth-to-speaker can switch to it by name.</p>
-    <div class="form">
-      <label for="learnName">Name</label><input id="learnName" placeholder="e.g. Turntable" autocomplete="off">
-      <span>Connected to</span>
-      <div class="row">
-        <label><input type="radio" name="learnKind" value="hdmi" checked onchange="learnKind()"> HDMI</label>
-        <label><input type="radio" name="learnKind" value="analog" onchange="learnKind()"> Analog or optical, on the receiver</label>
-      </div>
+
+  <section class="card"><h2>Devices</h2>
+    <div class="row" id="tabs" role="tablist" aria-label="HDMI port" style="margin-top:8px"></div>
+    <div id="port">Loading...</div>
+  </section>
+
+  <section class="card">
+    <div class="row head"><h2>Phones</h2><div class="row"><span id="pairing" class="muted"></span><button onclick="pair()">Pair new phone</button></div></div>
+    <p class="muted" id="phonesHelp"></p>
+    <div class="muted" id="pairNote"></div>
+    <div id="phones"></div>
+    <div class="form" style="margin-top:10px"><label for="keys">Phone keys control</label>
+      <div><select id="keys" onchange="saveBoard()"></select><small>Volume keys go to the receiver, or to the TV without one.</small></div></div>
+  </section>
+
+  <section class="card"><h2>Settings</h2>
+    <div class="form" style="margin-top:10px">
+      <label for="gatewayName">Gateway name</label>
+      <div><input id="gatewayName" autocomplete="off"><small id="nameHint"></small></div>
+      <label for="bluetoothName">Bluetooth name</label>
+      <div><input id="bluetoothName" autocomplete="off"><small id="btHint"></small></div>
+      <label for="deviceType">Shows up on the TV as</label>
+      <div><select id="deviceType"><option value="playback">Player</option><option value="recorder">Recorder</option><option value="tuner">Tuner</option></select>
+        <small>Change only if the TV hides the board or its menu.</small></div>
     </div>
-    <div id="learnHdmi">
-      <ol><li>With the TV or receiver remote, switch to that input.</li><li>Press <b>Add current input</b>.</li></ol>
-      <div class="row"><button class="primary" onclick="learn()">Add current input</button><span class="muted learned"></span></div>
-    </div>
-    <div id="learnAnalog" hidden>
-      <ol><li>Pick the input number and press <b>Try</b>. The receiver switches to it.</li><li>When you hear the right device, press <b>Add this input</b>.</li></ol>
-      <div class="row"><label for="inputNo">Input</label><select id="inputNo"></select><button onclick="testInput()">Try</button>
-        <button class="primary" onclick="learn(true)">Add this input</button><span class="muted learned"></span></div>
-    </div>
+    <div class="row" style="margin-top:10px"><button onclick="saveBoard(true)">Save</button></div>
   </section>
-  <section class="card"><h2>Phones</h2>
-    <p class="muted">Pair a phone, then use a Bluetooth keyboard app on it as a TV remote.</p>
-    <div class="row"><button onclick="boardPost('/api/pair')">Pair a phone</button><span id="pairing" class="muted"></span></div>
-  </section>
-  <section class="card"><h2 id="portTitle">Port settings</h2>
-    <div id="portForm"></div>
-    <div class="row"><button class="primary" onclick="saveSettings('port')">Save</button><span id="portSaved" class="muted"></span></div>
-  </section>
-  <section class="card"><h2>Board settings</h2>
-    <p class="muted">For every HDMI port.</p>
-    <div id="boardForm"></div>
-    <div class="row"><button class="primary" onclick="saveSettings('board')">Save</button><span id="boardSaved" class="muted"></span></div>
-  </section>
-  <details class="card"><summary>Activity</summary>
-    <h3>Apps</h3><div id="peers"></div>
-    <h3>Sessions</h3><div id="sessions"></div>
+
+  <section class="card"><h2>Connections</h2><div id="conns" style="margin-top:8px"></div></section>
+
+  <details class="card"><summary>Diagnostics</summary>
+    <dl id="diag"></dl>
     <h3>Events</h3><div id="log"></div>
   </details>
 </main>
@@ -97,310 +96,219 @@
 // Board calls are under /api; each HDMI port's calls under /cecN/api (N from 0).
 const base = location.pathname.replace(/\/$/, "");
 const PORT_ID = /^cec\d+$/;
-const BOARD = ["/api/ports", "/api/pair"];
-// Only ids the server listed: a crafted #hash must never become part of a URL.
-let port = "";
-// `board`: under /api (board settings) rather than the selected port's /cecN/api.
-const api = (p, board = BOARD.some((b) => p.startsWith(b))) => base + (board ? "" : "/" + port) + p;
-let snap = null, board = null, events = null, asked = false;
+const BOARD = ["/api/ports", "/api/pair", "/api/phones"];
+const KINDS = { tv: "TV", audio_system: "Receiver", playback: "Player", recorder: "Recorder", tuner: "Tuner" };
+let port = "", board = null, snap = null, portCfg = null, boardCfg = null, events = null;
 
-// API token (http.token): asked once, kept in this browser only.
-function token() {
-  try { return localStorage.getItem("token") || ""; } catch (e) { return ""; }
-}
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const $ = (id) => document.getElementById(id);
+const token = () => { try { return localStorage.getItem("token") || ""; } catch (e) { return ""; } };
+const url = (p, onBoard) => base + (onBoard ? "" : "/" + port) + p;
 
-async function call(path, options = {}, board = undefined) {
+async function call(path, options = {}, onBoard = BOARD.some((b) => path.startsWith(b))) {
   const headers = { "Content-Type": "application/json", "X-Web-UI": "1", ...(token() ? { Authorization: "Bearer " + token() } : {}) };
-  const r = await fetch(api(path, board), { ...options, headers });
-  if (r.status === 401) {
-    if (!asked) {
-      asked = true;
-      const t = prompt("API token (http.token)");
-      if (t) {
-        try { localStorage.setItem("token", t); } catch (e) {}
-        location.reload();
-      }
-    }
-    throw new Error("token required");
-  }
-  return r;
+  const r = await fetch(url(path, onBoard), { ...options, headers });
+  if (r.status === 401) { $("login").hidden = false; throw new Error("password required"); }
+  const json = r.headers.get("content-type")?.includes("json") ? await r.json() : null;
+  if (!r.ok) throw new Error(json?.error || r.statusText);
+  return json;
+}
+const post = (path, body, method = "POST", onBoard) => call(path, { method, body: body ? JSON.stringify(body) : undefined }, onBoard);
+
+function login(e) {
+  e.preventDefault();
+  try { localStorage.setItem("token", $("password").value); } catch (err) {}
+  location.reload();
 }
 
-async function post(path, body, method = "POST", board = undefined) {
-  const r = await call(path, { method, body: body ? JSON.stringify(body) : undefined }, board);
-  return r.headers.get("content-type")?.includes("json") ? r.json() : null;
+function say(text) {
+  $("status").textContent = text;
+  $("status").hidden = !text;
 }
-
-const boardPost = (path, body) => post(path, body).then(load, report);
-
-function report(e) {
-  document.getElementById("sub").textContent = "Error: " + e.message;
-}
+const fail = (e) => say("Error: " + e.message);
+const saved = () => say("");
 
 function pick(id) {
   if (!PORT_ID.test(id)) return;
   port = id;
   if (location.hash !== "#" + id) history.replaceState(null, "", "#" + id);
-  snap = null;
-  document.getElementById("log").innerHTML = "";
+  $("log").innerHTML = "";
   if (events) events.close();
-  events = new EventSource(api("/api/events") + (token() ? "?token=" + encodeURIComponent(token()) : ""));
+  events = new EventSource(url("/api/events") + (token() ? "?token=" + encodeURIComponent(token()) : ""));
   events.onmessage = (m) => {
-    document.getElementById("log").insertAdjacentHTML("afterbegin", `<div>${new Date().toLocaleTimeString()} ${esc(m.data)}</div>`);
+    $("log").insertAdjacentHTML("afterbegin", `<div>${new Date().toLocaleTimeString()} ${esc(m.data)}</div>`);
     soon();
   };
-  events.onerror = () => { if (events.readyState === EventSource.CLOSED) report(new Error("live updates stopped")); };
   load();
-  loadSettings("port");
-}
-
-async function toggle(id, enabled) {
-  try {
-    const r = await post(`/api/ports/${id}/enabled`, { enabled: !enabled });
-    if (r && !r.ok) alert(r.error);
-    else if (r?.restart_needed) alert(`The port is ${enabled ? "off" : "on"} after the app restarts.`);
-  } catch (e) { report(e); }
-  load();
-}
-
-function portRow(p) {
-  const state = !p.enabled ? `<span class="badge off">off</span>` : `<span class="badge ${p.up ? "on" : "off"}">${p.up ? "connected" : "not open"}</span>`;
-  return `<div class="row dev"><button class="${p.id === port ? "current" : ""}" onclick="pick('${esc(p.id)}')">HDMI ${p.hdmi}</button>
-    <span>${esc(p.name)}</span><span class="muted">${esc(p.device)}</span>${state}
-    <button onclick="toggle('${esc(p.id)}', ${p.enabled})">${p.enabled ? "Turn off" : "Turn on"}</button></div>`;
-}
-
-function apply(device, fields) {
-  return post("/api/cmd", { id: "web-" + Date.now(), from: "web", action: "apply", targets: [{ device, ...fields }] }).then(show, report);
-}
-
-function show(reply) {
-  const bad = reply?.results?.filter((r) => !r.ok);
-  if (bad?.length) alert(bad.map((r) => `${r.device} ${r.field}: ${r.message || r.error}`).join("\n"));
-  load();
-}
-
-function esc(s) {
-  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-}
-
-function deviceRow(d, st) {
-  const c = d.capabilities, s = st || {}, id = esc(d.id);
-  const parts = [];
-  if (c.power) parts.push(`<button onclick="apply('${id}',{power:'on'})">On</button><button onclick="apply('${id}',{power:'standby'})">Standby</button>`);
-  if (c.source) parts.push(`<select onchange="apply('bus',{source:this.value})">${c.source.options.map((o) =>
-    `<option value="${esc(o.id)}" ${snap.state.bus.source === o.id ? "selected" : ""}>${esc(o.name)}</option>`).join("")}</select>`);
-  if (c.system_audio) parts.push(`<button onclick="apply('${id}',{system_audio:'${s.system_audio === "on" ? "off" : "on"}'})">System audio ${s.system_audio === "on" ? "off" : "on"}</button>`);
-  if (c.volume) parts.push(`<button onclick="apply('${id}',{volume:'down'})">Vol -</button><button onclick="apply('${id}',{volume:'up'})">Vol +</button><button onclick="apply('${id}',{volume:'${s.muted ? "unmute" : "mute"}'})">${s.muted ? "Unmute" : "Mute"}</button>`);
-  if (c.audio_input) parts.push(`<select onchange="apply('${id}',{audio_input:this.value})"><option value="" disabled selected>Audio input</option>${c.audio_input.options.map((o) => `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join("")}</select>`);
-  const power = s.power ? `<span class="badge ${s.power === "on" ? "on" : "off"}">${esc(s.power)}</span>` : "";
-  const online = d.id === "bus" ? "" : `<span class="badge ${s.online ? "on" : "off"}">${s.online ? "online" : "offline"}</span>`;
-  const vol = s.volume != null ? `<span class="muted">volume ${s.volume}${s.muted ? " (muted)" : ""}</span>` : "";
-  const extra = d.id === "bus" ? "" : `<button onclick="rename('${id}')">Rename</button><button onclick="forget('${id}')">Forget</button>`;
-  return `<div class="dev"><div class="row"><b>${esc(d.name)}</b><span class="muted">${id} ${esc(d.vendor || "")}</span>${online}${power}${vol}</div>
-    <div class="row" style="margin-top:6px">${parts.join("")}${extra}</div></div>`;
 }
 
 // Events come in bursts (a held volume key): one reload for the burst.
 let timer = null;
-function soon() {
-  clearTimeout(timer);
-  timer = setTimeout(load, 300);
-}
+function soon() { clearTimeout(timer); timer = setTimeout(load, 300); }
 
 async function load() {
   try {
-    board = await (await call("/api/ports")).json();
-    document.getElementById("ports").innerHTML = board.ports.map(portRow).join("");
-    document.getElementById("pairing").textContent = board.pairing_secs_left ? `open for ${board.pairing_secs_left}s` : "";
+    board = await call("/api/ports");
     if (!board.ports.some((p) => p.id === port)) {
       const wanted = board.ports.find((p) => p.id === location.hash.slice(1));
       return pick((wanted || board.ports.find((p) => p.enabled) || board.ports[0]).id);
     }
-    const current = board.ports.find((p) => p.id === port);
-    document.getElementById("portTitle").textContent = `Port settings: HDMI ${current.hdmi}`;
-    const asking = port;
-    const state = await (await call("/api/state")).json();
+    const asking = port, p = board.ports.find((x) => x.id === port);
+    const [state, cfg] = p.started ? await Promise.all([call("/api/state"), call("/api/config")]) : [null, null];
     if (asking !== port) return; // switched ports meanwhile
-    snap = state;
-  } catch (e) {
-    return report(e);
-  }
-  document.getElementById("name").textContent = snap.info.name;
-  document.getElementById("sub").textContent = `${snap.info.node} - version ${snap.info.version} - HDMI address ${snap.state.bus.physical_address || "none"}`;
-  document.getElementById("devices").innerHTML = snap.devices.map((d) => deviceRow(d, snap.state.devices[d.id])).join("") || "No devices yet.";
-  document.getElementById("problems").innerHTML = snap.problems.map((p) =>
-    `<div class="card problem"><b>${esc(p.title)}</b><div>${esc(p.detail)}</div>${p.fix.length ? `<pre>${esc(p.fix.join("\n"))}</pre>` : ""}</div>`).join("");
-  document.getElementById("sessions").innerHTML = snap.sessions.length
-    ? snap.sessions.map((s) => `<div>${esc(s.owner)} / ${esc(s.name)}: ${s.held.map((h) => `${esc(h.device)}.${esc(h.field)}${h.taken_over ? " (taken over)" : ""}`).join(", ")}</div>`).join("")
-    : `<div class="muted">No open sessions.</div>`;
-  document.getElementById("peers").innerHTML = snap.peers.map((p) =>
-    `<div>${esc(p.info.name)} <span class="muted">${esc(p.info.app)}</span> <span class="badge ${p.online ? "on" : "off"}">${p.online ? "online" : "offline"}</span></div>`).join("")
-    || `<div class="muted">No other apps.</div>`;
+    snap = state; portCfg = cfg;
+  } catch (e) { return fail(e); }
+  renderBoard();
+  renderPort();
 }
 
-function learnKind() {
-  const analog = document.querySelector("input[name=learnKind]:checked").value === "analog";
-  document.getElementById("learnHdmi").hidden = analog;
-  document.getElementById("learnAnalog").hidden = !analog;
+function renderBoard() {
+  $("name").textContent = board.name;
+  $("sub").textContent = `HDMI-CEC gateway ${board.version}`;
+  $("tabs").hidden = board.ports.length < 2;
+  $("tabs").innerHTML = board.ports.map((p) => `<button role="tab" aria-selected="${p.id === port}" onclick="pick('${esc(p.id)}')">HDMI ${p.hdmi} · ${esc(!p.enabled ? "disabled" : p.tv || "no device")}</button>`).join("");
+  const left = board.pairing_secs_left;
+  $("pairing").textContent = left ? `Open for pairing, ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}` : "";
+  const keysPort = board.ports.find((p) => p.hdmi === board.keys_port);
+  const tv = `${keysPort?.tv || "TV"} (HDMI ${board.keys_port})`;
+  const keys = $("keys"), value = keys.value;
+  keys.innerHTML = [["tv", tv], ["source", `Current input on HDMI ${board.keys_port}`], ["off", "Nothing"]]
+    .map(([v, t]) => `<option value="${v}">${esc(t)}</option>`).join("");
+  keys.value = value || "tv";
+  $("phonesHelp").innerHTML = `Phones pair with <b>${esc(boardCfg?.bluetooth.name || "this board")}</b>. With a Bluetooth keyboard app on the phone, its arrow, OK and volume keys work as a TV remote.`;
+  const m = board.mqtt;
+  const mqtt = item("MQTT broker", m.broker || (m.enabled ? "Not connected. Set MQTT_HOST, or MQTT_ENABLED=false." : "Off (MQTT_ENABLED)"), m.broker ? "connected" : "", !!m.broker);
+  $("conns").innerHTML = mqtt + board.peers.map((p) => item(p.info.app, `"${p.info.name}" · version ${p.info.version}`, p.online ? "online" : "offline", p.online)).join("");
 }
 
-function learned(text) {
-  document.querySelectorAll(".learned").forEach((el) => { el.textContent = text; });
+function item(title, detail, state, on, actions = "") {
+  return `<div class="row item"><div><b>${esc(title)}</b><small>${esc(detail)}</small></div>${state ? `<span class="${on ? "on" : "muted"}">${esc(state)}</span>` : ""}${actions}</div>`;
 }
 
-async function learn(analog) {
-  const field = document.getElementById("learnName");
-  const name = field.value.trim();
-  if (!name) { learned("Enter a name first."); field.focus(); return; }
-  const target = analog ? { device: "audio", name, audio_input: "input:" + document.getElementById("inputNo").value } : { device: "audio", name };
-  try {
-    const r = await post("/api/cmd", { id: "web-" + Date.now(), from: "web", action: "learn_input", targets: [target] });
-    const bad = r?.results?.find((x) => !x.ok);
-    if (bad) { learned(""); alert(bad.message || bad.error); return; }
-    field.value = "";
-    learned(`Added "${name}".`);
+function toggle(label, hint, checked, change) {
+  return `<label class="switch"><input type="checkbox" role="switch" ${checked ? "checked" : ""} onchange="${change}"><span>${esc(label)}${hint ? `<small>${esc(hint)}</small>` : ""}</span></label>`;
+}
+
+function renderPort() {
+  const p = board.ports.find((x) => x.id === port);
+  let body = `<div class="row head"><span class="muted">${esc(p.device)}</span>
+    <label class="switch"><span class="${p.enabled ? "on" : "muted"}">${p.enabled ? "Enabled" : "Disabled"}</span><input type="checkbox" role="switch" ${p.enabled ? "checked" : ""} onchange="setEnabled(this.checked)"></label></div>`;
+  const note = (id) => snap?.problems.find((x) => x.id === id);
+  if (!p.enabled || !p.started) body += `<p class="muted">HDMI ${p.hdmi} is disabled.</p>`;
+  else if (note("hpd") && !snap.devices.some((d) => d.id !== "bus")) body += `<p class="muted">${esc(note("hpd").title)}.</p>`;
+  else body += devices() + `<h3>HDMI ${p.hdmi} settings</h3>`
+    + toggle("Report HDMI-CEC actions over MQTT", `Remote keys, power and input changes seen on HDMI ${p.hdmi} are published as MQTT events. Other apps and Home Assistant automations can act on them.`, portCfg.cec.report_events, "setPort('report_events', this.checked)")
+    + toggle("Act as the sound system", `The board takes the receiver role on HDMI ${p.hdmi}. The TV then mutes its own speakers and sends its volume and mute keys here. Only without a receiver.`, portCfg.cec.audio_system, "setPort('audio_system', this.checked)");
+  $("port").innerHTML = body;
+  // Warnings and errors at the top; notes (no broker, nothing connected) where they belong.
+  const problems = snap?.problems || [], shown = (x) => `<b>${esc(x.title)}</b><div>${esc(x.detail)}</div>${x.fix.length ? `<pre>${esc(x.fix.join("\n"))}</pre>` : ""}`;
+  $("problems").innerHTML = problems.filter((x) => x.level !== "info").map((x) => `<div class="card warn">${shown(x)}</div>`).join("");
+  $("pairNote").innerHTML = note("bluetooth") ? shown(note("bluetooth")) : "";
+  const notes = problems.filter((x) => x.level === "info" && !["hpd", "bluetooth", "mqtt"].includes(x.id));
+  $("diag").innerHTML = board.ports.map((x) => `<dt>HDMI ${x.hdmi}</dt><dd>${esc(x.device)}${x.id === port && snap ? `, address ${esc(snap.state.bus.physical_address || "none")}, id ${esc(snap.info.node)}` : ""}</dd>`).join("")
+    + `<dt>Bluetooth adapter</dt><dd>${esc(board.bluetooth_adapter)}</dd>`
+    + `<dt>Page password</dt><dd>${board.password ? "Set (WEB_PASSWORD)" : "Not set: anyone on your network can open this page. Set WEB_PASSWORD when installing to require one."}</dd>`
+    + notes.map((x) => `<dt>${esc(x.title)}</dt><dd>${esc(x.detail)}</dd>`).join("")
+    + `<dt>Open sessions</dt><dd>${esc(snap?.sessions.map((s) => `${s.owner}: ${s.held.map((h) => `${h.device} ${h.field}`).join(", ")}`).join("; ") || "None")}</dd>`;
+}
+
+function devices() {
+  const bus = snap.devices.find((d) => d.id === "bus");
+  const list = snap.devices.filter((d) => d.id !== "bus");
+  if (!list.length) return `<p class="muted">No devices yet. They show up when the TV is connected and on.</p>`;
+  const source = bus.capabilities.source.options.map((o) => `<option value="${esc(o.id)}" ${snap.state.bus.source === o.id ? "selected" : ""}>${esc(o.name)}</option>`).join("");
+  return `<div class="form" style="margin:8px 0"><label for="src">Input</label><div><select id="src" onchange="apply('bus', {source: this.value})">${snap.state.bus.source ? "" : "<option selected disabled>Unknown</option>"}${source}</select>
+    <small>What the TV and receiver play. Devices without HDMI-CEC show up after the TV is switched to them once.</small></div></div>` + list.map(device).join("");
+}
+
+function device(d) {
+  const c = d.capabilities, s = snap.state.devices[d.id] || {}, id = esc(d.id), b = [];
+  const kind = d.id === "board_audio" ? "This board" : KINDS[d.kind] || "Device";
+  const info = [kind, s.online === false ? "offline" : s.power, s.volume != null ? `volume ${s.volume}${s.muted ? ", muted" : ""}` : ""].filter(Boolean).join(" · ");
+  if (c.volume) b.push(`<button onclick="apply('${id}', {volume: 'down'})" aria-label="Volume down">−</button><button onclick="apply('${id}', {volume: 'up'})" aria-label="Volume up">+</button><button onclick="apply('${id}', {volume: '${s.muted ? "unmute" : "mute"}'})">${s.muted ? "Unmute" : "Mute"}</button>`);
+  if (c.audio_input) b.push(`<select onchange="apply('${id}', {audio_input: this.value})" aria-label="Sound from"><option value="" disabled selected>Sound from</option>${c.audio_input.options.map((o) => `<option value="${esc(o.id)}">${esc(o.name)}</option>`).join("")}</select>`);
+  if (c.power) b.push(`<button onclick="apply('${id}', {power: '${s.power === "on" ? "standby" : "on"}'})">${s.power === "on" ? "Turn off" : "Turn on"}</button>`);
+  if (d.id !== "board_audio") b.push(`<button onclick="rename('${id}')">Rename</button><button onclick="forget('${id}')">Remove</button>`);
+  return item(d.name, info, "", false, `<div class="row">${b.join("")}</div>`);
+}
+
+function apply(device, fields) {
+  return post("/api/cmd", { id: "web-" + Date.now(), from: "web", action: "apply", targets: [{ device, ...fields }] }).then((r) => {
+    const bad = r?.results?.filter((x) => !x.ok);
+    say(bad?.length ? bad.map((x) => x.message || x.error).join(". ") : "");
     load();
-  } catch (e) { report(e); }
-}
-
-function testInput() {
-  apply("audio", { audio_input: "input:" + document.getElementById("inputNo").value });
+  }, fail);
 }
 
 function rename(id) {
   const name = prompt("Name");
-  if (name !== null) post(`/api/devices/${id}/name`, { name }).then(load, report);
+  if (name !== null) post(`/api/devices/${id}/name`, { name }).then(load, fail);
 }
 
 function forget(id) {
-  if (confirm("Forget this device? Its Home Assistant entities are removed.")) post(`/api/devices/${id}/forget`).then(load, report);
+  if (confirm("Remove this device? Its Home Assistant entities are removed too. It comes back when it is seen again.")) post(`/api/devices/${id}/forget`).then(load, fail);
 }
 
-// Settings forms. A field: [path in config.json, label, kind, hint, options]; "h3" starts a
-// group, "more" puts the fields after it under "More settings". Fields not listed keep
-// their value (config.json): the form edits the loaded settings and sends all of them back.
-const DEVICE_TYPES = [["playback", "Player"], ["recorder", "Recorder"], ["tuner", "Tuner"]];
-const PORT_FIELDS = [
-  ["name", "Name", "text", "Shown in Home Assistant and other apps."],
-  ["cec.audio_system", "TV volume keys control the speaker", "check", "The board acts as the audio system. The TV mutes its own speakers."],
-  ["more"],
-  ["cec.osd_name", "Name on the TV", "text", "14 characters at most. Empty: the name above."],
-  ["cec.device_type", "Shows up on the TV as", "select", "", DEVICE_TYPES],
-  ["cec.physical_address", "HDMI address while the TV is off", "text", "For example 2.0.0.0. Empty: ask the TV."],
-  ["cec.power_poll_secs", "Check power every (seconds)", "number"],
-];
-const BOARD_FIELDS = [
-  ["h3", "MQTT"],
-  ["mqtt.enabled", "Use MQTT", "check", "For Home Assistant and bluetooth-to-speaker. As a Home Assistant app the broker is found by itself."],
-  ["mqtt.host", "Broker host", "text", "A broker on this host is host.docker.internal. MQTT_HOST and the other MQTT_ variables win over these."],
-  ["mqtt.port", "Port", "number"],
-  ["mqtt.username", "User", "text"],
-  ["mqtt.password", "Password", "password"],
-  ["h3", "Bluetooth"],
-  ["bluetooth.name", "Bluetooth name", "text", "Name phones see. With bluetooth-to-speaker on this host, use the same name. Empty: keep the host's name."],
-  ["hid.keys", "Phone keys control", "select", "Keys of the Bluetooth keyboard app on a paired phone.", [["off", "Nothing"], ["tv", "TV"], ["source", "Current source"]]],
-  ["h3", "This page"],
-  ["http.token", "Access token", "password", "Asked once in each browser. Empty: anyone on the network can open this page."],
-  ["more"],
-  ["mqtt.discovery_prefix", "Home Assistant discovery prefix", "text"],
-  ["http.allowed_hosts", "Extra host names", "list", "Besides IP addresses, localhost and *.local; comma separated."],
-];
-const settings = { port: null, board: null };
-
-// "hid.keys" is hid.enabled and hid.target in one choice.
-function getPath(o, p) {
-  if (p === "hid.keys") return o.hid?.enabled ? o.hid.target : "off";
-  return p.split(".").reduce((v, k) => (v == null ? v : v[k]), o);
+function setEnabled(enabled) {
+  post(`/api/ports/${port}/enabled`, { enabled }).then((r) => { saved(r); load(); }, fail);
 }
-function setPath(o, p, value) {
-  if (p === "hid.keys") {
-    o.hid.enabled = value !== "off";
-    if (value !== "off") o.hid.target = value;
-    return;
+
+function setPort(field, value) {
+  const cfg = structuredClone(portCfg);
+  cfg.cec[field] = value;
+  post("/api/config", cfg, "PUT", false).then((r) => { saved(r); load(); }, fail);
+}
+
+async function loadBoard() {
+  try { boardCfg = await call("/api/config", {}, true); } catch (e) { return fail(e); }
+  $("gatewayName").value = boardCfg.name;
+  $("nameHint").textContent = `In the TV's input list (first 14 characters), Home Assistant and other apps. HDMI 2 and up add "HDMI N".`;
+  $("bluetoothName").value = boardCfg.bluetooth.name;
+  $("bluetoothName").disabled = board?.bt_name_env;
+  $("btHint").textContent = board?.bt_name_env ? "Set by BT_NAME." : "Name phones see. With bluetooth-to-speaker on this host, set it there. Empty: the host's name.";
+  $("deviceType").value = boardCfg.cec.device_type;
+  $("keys").value = boardCfg.hid.enabled ? boardCfg.hid.target : "off";
+}
+
+// `settings`: also the Settings fields (Save); else only phone keys.
+function saveBoard(settings) {
+  const cfg = structuredClone(boardCfg), keys = $("keys").value;
+  if (settings) {
+    cfg.name = $("gatewayName").value;
+    cfg.bluetooth.name = $("bluetoothName").value;
+    cfg.cec.device_type = $("deviceType").value;
   }
-  const keys = p.split(".");
-  const last = keys.pop();
-  keys.reduce((v, k) => (v[k] ??= {}), o)[last] = value;
+  cfg.hid.enabled = keys !== "off";
+  if (keys !== "off") cfg.hid.target = keys;
+  post("/api/config", cfg, "PUT", true).then(() => { say(settings ? "Saved." : ""); loadBoard(); load(); }, fail);
 }
 
-function renderForm(id, fields, cfg) {
-  const parts = [[]];
-  fields.forEach(([path, label, kind, hint, options], i) => {
-    const out = parts[parts.length - 1];
-    if (path === "more") return parts.push([]);
-    if (path === "h3") return out.push(`<h3>${esc(label)}</h3>`);
-    const v = getPath(cfg, path);
-    const fid = `${id}-${i}`;
-    let input;
-    if (kind === "check") input = `<input type="checkbox" id="${fid}" ${v ? "checked" : ""}>`;
-    else if (kind === "select") {
-      // Keep a value the list does not have (set in config.json).
-      const list = options.some(([o]) => o === v) || v == null ? options : [...options, [v, v]];
-      input = `<select id="${fid}">${list.map(([o, text]) => `<option value="${esc(o)}" ${o === v ? "selected" : ""}>${esc(text)}</option>`).join("")}</select>`;
-    } else {
-      const value = kind === "list" ? (v || []).join(", ") : v ?? "";
-      input = `<input type="${kind === "list" ? "text" : kind}" id="${fid}" value="${esc(value)}" autocomplete="off">`;
-    }
-    out.push(`<label for="${fid}">${esc(label)}</label>${input}${hint ? `<div class="hint muted">${esc(hint)}</div>` : ""}`);
-  });
-  const [main, more] = parts;
-  document.getElementById(id).innerHTML = `<div class="form">${main.join("")}</div>`
-    + (more ? `<details><summary>More settings</summary><div class="form">${more.join("")}</div></details>` : "");
-}
-
-function readForm(id, fields, cfg) {
-  const out = structuredClone(cfg);
-  fields.forEach(([path, , kind], i) => {
-    if (path === "h3" || path === "more") return;
-    const el = document.getElementById(`${id}-${i}`);
-    const value = kind === "check" ? el.checked
-      : kind === "number" ? Number(el.value)
-      : kind === "list" ? el.value.split(",").map((s) => s.trim()).filter(Boolean)
-      : el.value;
-    setPath(out, path, value);
-  });
-  return out;
-}
-
-async function loadSettings(which) {
-  const asking = port;
+async function loadPhones() {
   try {
-    const cfg = await (await call("/api/config", {}, which === "board")).json();
-    if (which === "port" && asking !== port) return;
-    settings[which] = cfg;
-    renderForm(which + "Form", which === "port" ? PORT_FIELDS : BOARD_FIELDS, cfg);
-  } catch (e) { report(e); }
+    const list = await call("/api/phones");
+    $("phones").innerHTML = list.map((p) => item(p.name, p.connected ? "Connected" : "Not connected", "", false,
+      `<button onclick="removePhone('${esc(p.address)}', '${esc(p.name).replace(/'/g, "\\'")}')">Remove</button>`)).join("")
+      || `<p class="muted">No phones yet.</p>`;
+  } catch (e) { fail(e); }
 }
 
-async function saveSettings(which) {
-  if (!settings[which]) return;
-  const fields = which === "port" ? PORT_FIELDS : BOARD_FIELDS;
-  const cfg = readForm(which + "Form", fields, settings[which]);
-  const status = document.getElementById(which + "Saved");
-  status.textContent = "Saving...";
-  try {
-    // The board form goes to /api/config, a port's to /cecN/api/config.
-    const r = await post("/api/config", cfg, "PUT", which === "board");
-    if (!r?.ok) { status.textContent = ""; alert(r?.error || "Not saved"); return; }
-    if (which === "board" && cfg.http.token !== "********") {
-      try { cfg.http.token ? localStorage.setItem("token", cfg.http.token) : localStorage.removeItem("token"); } catch (e) {}
-    }
-    status.textContent = r.restart_needed ? "Saved. Restart the app to apply." : "Saved.";
-    loadSettings(which);
-    load();
-  } catch (e) { status.textContent = ""; report(e); }
+function removePhone(address, name) {
+  if (confirm(`Remove ${name}? It must pair again to work as a remote or play music.`)) post(`/api/phones/${address}/remove`).then(loadPhones, fail);
 }
 
-document.getElementById("inputNo").innerHTML = [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `<option>${n}</option>`).join("");
+function pair() {
+  post("/api/pair").then(() => { say("Pairing is open. Pick this board in the phone's Bluetooth settings."); load(); }, fail);
+}
+
 // Links from other apps point at a port: /#cec1.
 window.addEventListener("hashchange", () => {
   const id = location.hash.slice(1);
   if (id !== port && board?.ports.some((p) => p.id === id)) pick(id);
 });
-load();
-loadSettings("board");
+load().then(loadBoard);
+loadPhones();
 setInterval(load, 10000);
+setInterval(loadPhones, 15000);
 </script>
 </body>
 </html>

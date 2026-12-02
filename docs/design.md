@@ -271,7 +271,7 @@ Rules:
 
 - MQTT has no sender identity, so `from` is not verified. Anyone who can publish to the broker can send commands, the same as for any MQTT device in Home Assistant. The broker's login and access lists are the real protection; the HA Mosquitto app requires a login.
 - Replies always go to `reply/<from>` under the gateway's own base, so a command cannot make the gateway publish anywhere else (for example into `homeassistant/` to create fake entities).
-- The HTTP API (section 12) serves the web UI only, like the speaker; Home Assistant and other apps use MQTT. Every API call, reads included, needs the `X-Web-UI: 1` header (a browser sends a custom header to another site only after a CORS preflight, which the gateway never answers) and must come from the same origin: `Sec-Fetch-Site: same-origin`, or, in browsers without that header, an `Origin` equal to the Host. The event stream cannot carry headers and needs `Sec-Fetch-Site: same-origin`. The API has no login by default. `http.token` turns on a bearer token (`Authorization: Bearer`, or `?token=` for the event stream) for every call except through HA ingress. Ingress is recognized by the address of the ingress proxy (172.30.32.2), never by a header. Requests whose Host is not an IP address, `localhost`, `*.local` or listed in `http.allowed_hosts` are refused (DNS rebinding). The health check loads the page (`/`), not the API.
+- The HTTP API (section 12) serves the web UI only, like the speaker; Home Assistant and other apps use MQTT. Every API call, reads included, needs the `X-Web-UI: 1` header (a browser sends a custom header to another site only after a CORS preflight, which the gateway never answers) and must come from the same origin: `Sec-Fetch-Site: same-origin`, or, in browsers without that header, an `Origin` equal to the Host. The event stream cannot carry headers and needs `Sec-Fetch-Site: same-origin`. The API has no login by default. `WEB_PASSWORD` turns on a bearer token (`Authorization: Bearer`, or `?token=` for the event stream) for every call except through HA ingress. Ingress is recognized by the address of the ingress proxy (172.30.32.2), never by a header. Requests whose Host is not an IP address, `localhost`, `*.local` or listed in `http.allowed_hosts` are refused (DNS rebinding). The health check loads the page (`/`), not the API.
 - Mounting `/dev/input` (section 13) lets the container read every input device on the host, including a keyboard. The code only opens paired phones, but the permission is wider. Leave HID off (`hid.enabled: false`) when no phone keys are needed.
 - `cec.allow_raw` (off by default) allows sending raw CEC frames over HTTP for debugging.
 
@@ -365,7 +365,7 @@ No libcec. The most common user complaints about CEC on a Pi come from libcec bu
 
 ### 7.1 The gateway's own role on the bus
 
-Configurable, because users ask for it: `cec.device_type` (`playback` default, `recorder`, `tuner`), `cec.physical_address` (from EDID by default), `cec.osd_name` (board name by default). The kernel picks a free logical address for the device type.
+Configurable, because users ask for it: `cec.device_type` (`playback` default, `recorder`, `tuner`), `cec.physical_address` (from EDID by default, file only). The name in the TV's input list is the gateway name (first 14 characters). The kernel picks a free logical address for the device type.
 
 The gateway opens the adapter as initiator and follower, so the kernel answers the core messages. It answers the rest the way a playback device must, or TVs show errors or refuse to list it:
 
@@ -467,7 +467,7 @@ The right command depends on the setup. The speaker's UI shows the choices that 
 | B, power only | `{"device":"audio","power":"on"}` | User picks the input once by hand; many receivers remember it |
 | C | `{"device":"audio","power":"on"}`, `{"device":"bus","source":"hdmi:2.0.0.0"}` | Source learned once |
 
-**Learn** (`learn_input`, or **Add an input** in the gateway UI): the user selects the input on the receiver by hand and presses **Add current input**. The gateway sends Request Active Source. If a device answers, the answer becomes a named `source` option. If none answers (analog input), the UI offers to try 0x6A with input numbers 1 to 8 and keeps the one that works as an `audio_input` option. If none works, the receiver has `power` but that input cannot be selected over CEC; the consumer UI says so.
+**Learn** (`learn_input`, over MQTT): the user selects the input on the receiver by hand. A source without HDMI-CEC needs no learning: when the TV switches to it, the TV announces its address (Routing Change) and the gateway keeps it as a source named after the input ("HDMI 3"). For `learn_input` the gateway sends Request Active Source. If a device answers, the answer becomes a named `source` option. If none answers (analog input), the UI offers to try 0x6A with input numbers 1 to 8 and keeps the one that works as an `audio_input` option. If none works, the receiver has `power` but that input cannot be selected over CEC; the consumer UI says so.
 
 ### 8.6 Virtual audio system (TV volume keys to the speaker)
 
@@ -612,15 +612,17 @@ For the web UI only (3.8); it may change with any release. Commands use the same
 | GET | `/api/info` | The first port's announcement |
 | GET | `/api/ports` | Every HDMI port found at start, on or off, and the pairing window |
 | POST | `/api/ports/cec{N}/enabled` | Turn a port on or off (after a restart) |
-| GET, PUT | `/api/config` | Board settings: `http`, `mqtt`, `bluetooth`, `hid` (passwords masked) |
+| GET, PUT | `/api/config` | Board settings: `name`, `bluetooth`, `hid`, `cec.device_type` (for every port). MQTT and HTTP are shown but only change in the file or the environment. |
+| GET | `/api/phones` | Paired phones |
+| POST | `/api/phones/{address}/remove` | Remove a paired phone |
 | POST | `/api/pair` | Open the pairing window (or ask bluetooth-to-speaker on this host to) |
 | GET | `/cec{N}/api/info`, `/cec{N}/api/devices`, `/cec{N}/api/state` | Same content as the MQTT topics |
 | GET | `/cec{N}/api/events` | SSE stream of events |
 | POST | `/cec{N}/api/cmd` | Any command (`apply`, sessions, `learn_input`, `rescan`); answers with the reply |
 | POST | `/cec{N}/api/devices/{id}/forget`, `/cec{N}/api/devices/{id}/name` | Forget or rename a device (section 4) |
-| GET, PUT | `/cec{N}/api/config` | Port settings: `name`, `cec`, `ha`, `quirks` |
+| GET, PUT | `/cec{N}/api/config` | Port settings: `cec`, `ha`, `quirks` |
 
-Web UI and same origin only, as in the speaker; optional `http.token` (3.8). Port 8781.
+Web UI and same origin only, as in the speaker; optional `WEB_PASSWORD` (3.8). Port 8781.
 
 ## 13. Packaging
 

@@ -43,4 +43,6 @@ services:
       # MQTT_HOST: "host.docker.internal"
       # MQTT_USERNAME: ""
       # MQTT_PASSWORD: ""
+      # Password for the web UI; empty: none:
+      # WEB_PASSWORD: ""
       RUST_LOG: info
