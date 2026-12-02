@@ -260,15 +260,34 @@ pub async fn paired_phones() -> std::collections::HashSet<String> {
     phones().await.into_iter().map(|p| p.address).collect()
 }
 
-/// Remove a paired phone (BlueZ `RemoveDevice`). Also removes it from bluetooth-to-speaker: both
-/// apps use the host's adapter.
-pub async fn remove_phone(app: &App, address: &str) -> zbus::Result<bool> {
+/// `connect`, `disconnect` or `remove` a paired phone. Removing also removes it from
+/// bluetooth-to-speaker: both apps use the host's adapter. False: no such phone or action.
+pub async fn phone_action(app: &App, address: &str, action: &str) -> zbus::Result<bool> {
     let Some(phone) = phones().await.into_iter().find(|p| p.address == address) else { return Ok(false) };
     let conn = Connection::system().await?;
-    let adapter = format!("/org/bluez/{}", app.cfg().bluetooth.adapter);
-    let device = ObjectPath::try_from(phone.path.as_str())?;
-    call(&conn, &adapter, "org.bluez.Adapter1", "RemoveDevice", &(device,)).await?;
+    match action {
+        "connect" => call(&conn, &phone.path, "org.bluez.Device1", "Connect", &()).await?,
+        "disconnect" => call(&conn, &phone.path, "org.bluez.Device1", "Disconnect", &()).await?,
+        "remove" => {
+            let adapter = format!("/org/bluez/{}", app.cfg().bluetooth.adapter);
+            let device = ObjectPath::try_from(phone.path.as_str())?;
+            call(&conn, &adapter, "org.bluez.Adapter1", "RemoveDevice", &(device,)).await?
+        }
+        _ => return Ok(false),
+    }
     Ok(true)
+}
+
+/// Close the pairing window before its time.
+pub async fn stop_pairing(app: &App) {
+    if let Ok(conn) = Connection::system().await {
+        let adapter = format!("/org/bluez/{}", app.cfg().bluetooth.adapter);
+        for prop in ["Discoverable", "Pairable"] {
+            let _ = set_prop(&conn, &adapter, prop, false).await;
+        }
+    }
+    app.pairing_until.store(0, Ordering::Relaxed);
+    app.notify();
 }
 
 async fn pair(app: Arc<App>, conn: Connection, is_default: bool, host: String) {

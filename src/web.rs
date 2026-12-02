@@ -45,7 +45,8 @@ pub async fn run(gateways: Vec<Arc<App>>, main: Arc<App>, data_dir: PathBuf, unr
         .route("/api/config", get(get_board_config).put(put_board_config))
         .route("/api/pair", post(pair))
         .route("/api/phones", get(phones))
-        .route("/api/phones/{address}/remove", post(remove_phone))
+        .route("/api/phones/{address}/{action}", post(phone_action))
+        .route("/api/pair/cancel", post(stop_pairing))
         .with_state(board.clone());
     for app in gateways {
         router = router.nest(&format!("/cec{}", app.hdmi), gateway_routes(app));
@@ -453,12 +454,17 @@ async fn phones() -> Json<Vec<crate::bluez::Phone>> {
     Json(crate::bluez::phones().await)
 }
 
-async fn remove_phone(State(board): State<Arc<Board>>, Path(address): Path<String>) -> Response {
-    match crate::bluez::remove_phone(&board.main, &address.to_lowercase()).await {
+async fn phone_action(State(board): State<Arc<Board>>, Path((address, action)): Path<(String, String)>) -> Response {
+    match crate::bluez::phone_action(&board.main, &address.to_lowercase(), &action).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => refused(&format!("Bluetooth: {e}")),
     }
+}
+
+async fn stop_pairing(State(board): State<Arc<Board>>) -> StatusCode {
+    crate::bluez::stop_pairing(&board.main).await;
+    StatusCode::NO_CONTENT
 }
 
 async fn pair(State(board): State<Arc<Board>>) -> StatusCode {

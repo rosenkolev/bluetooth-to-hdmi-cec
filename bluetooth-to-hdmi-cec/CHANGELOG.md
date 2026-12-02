@@ -10,7 +10,7 @@
   `cec.report_events`) and **Act as the sound system**.
 - Sources without HDMI-CEC are found when the TV switches to them; "Add an input" is gone
   (`learn_input` over MQTT stays).
-- Paired phones are listed and can be removed. Phone keys name the HDMI port they go to.
+- Paired phones are listed, as in bluetooth-to-speaker: connect, disconnect, remove; pairing can be stopped. Phone keys name the HDMI port they go to.
 - The web UI password is `WEB_PASSWORD` (Home Assistant: the `web_password` option);
   `http.token` is gone. MQTT is set in the environment only; `MQTT_ENABLED=false` turns it off.
 - No restart needed: a port starts and stops on its own (disabling closes its adapter and

@@ -614,7 +614,8 @@ For the web UI only (3.8); it may change with any release. Commands use the same
 | POST | `/api/ports/cec{N}/enabled` | Turn a port on or off (after a restart) |
 | GET, PUT | `/api/config` | Board settings: `name`, `bluetooth`, `hid`, `cec.device_type` (for every port). MQTT and HTTP are shown but only change in the file or the environment. |
 | GET | `/api/phones` | Paired phones |
-| POST | `/api/phones/{address}/remove` | Remove a paired phone |
+| POST | `/api/phones/{address}/{action}` | `connect`, `disconnect` or `remove` a paired phone |
+| POST | `/api/pair/cancel` | Close the pairing window |
 | POST | `/api/pair` | Open the pairing window (or ask bluetooth-to-speaker on this host to) |
 | GET | `/cec{N}/api/info`, `/cec{N}/api/devices`, `/cec{N}/api/state` | Same content as the MQTT topics |
 | GET | `/cec{N}/api/events` | SSE stream of events |

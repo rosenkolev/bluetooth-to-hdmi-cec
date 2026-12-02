@@ -26,7 +26,9 @@
   .item { align-items: flex-end; }
   .item > div:first-child { flex: 1 1 200px; }
   .item .row button, .item .row select { padding: 2px 8px; font-size: 13px; }
+  .item .row button.big { padding: 5px 10px; font-size: 15px; }
   .on { color: var(--ok); }
+  .badge { font-size: 12px; padding: 0 8px; border: 1px solid currentColor; border-radius: 99px; }
   button, select, input { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; }
   button { cursor: pointer; }
   button[aria-selected=true] { border-color: var(--accent); color: var(--accent); font-weight: 600; }
@@ -64,11 +66,12 @@
   </section>
 
   <section class="card">
-    <div class="row head"><h2>Phones</h2><div class="row"><span id="pairing" class="muted"></span><button onclick="pair()">Pair new phone</button></div></div>
+    <div class="row head"><h2>Phones</h2><button id="pairButton" onclick="pair()">Pair new phone</button></div>
+    <p class="muted" id="pairing"></p>
     <p class="muted" id="phonesHelp"></p>
     <div class="muted" id="pairNote"></div>
     <div id="phones"></div>
-    <div class="form" style="margin-top:10px"><label for="keys">Phone keys control</label>
+    <div class="form" style="border-top:1px solid var(--line);padding-top:10px"><label for="keys">Phone keys control</label>
       <div><select id="keys" onchange="saveBoard()"></select><small>Volume keys go to the receiver, or to the TV without one.</small></div></div>
   </section>
 
@@ -168,14 +171,16 @@ function renderBoard() {
   $("tabs").hidden = board.ports.length < 2;
   $("tabs").innerHTML = board.ports.map((p) => `<button role="tab" aria-selected="${p.id === port}" onclick="pick('${esc(p.id)}')">HDMI ${p.hdmi} · ${esc(!p.enabled ? "disabled" : p.tv || "no device")}</button>`).join("");
   const left = board.pairing_secs_left;
-  $("pairing").textContent = left ? `Open for pairing, ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}` : "";
+  const visible = boardCfg?.bluetooth.name || board.name;
+  $("pairing").textContent = left ? `Visible as "${visible}" for ${left}s: pick it in the phone's Bluetooth settings.` : "Hidden. Paired phones can still connect.";
+  $("pairButton").textContent = left ? "Stop pairing" : "Pair new phone";
   const keysPort = board.ports.find((p) => p.hdmi === board.keys_port);
   const tv = `${keysPort?.tv || "TV"} (HDMI ${board.keys_port})`;
   const keys = $("keys"), value = keys.value;
   keys.innerHTML = [["tv", tv], ["source", `Current input on HDMI ${board.keys_port}`], ["off", "Nothing"]]
     .map(([v, t]) => `<option value="${v}">${esc(t)}</option>`).join("");
   keys.value = value || "tv";
-  $("phonesHelp").innerHTML = `Phones pair with <b>${esc(boardCfg?.bluetooth.name || "this board")}</b>. With a Bluetooth keyboard app on the phone, its arrow, OK and volume keys work as a TV remote.`;
+  $("phonesHelp").textContent = "With a Bluetooth keyboard app on the phone, its arrow, OK and volume keys work as a TV remote.";
   const m = board.mqtt;
   const mqtt = item("MQTT broker", m.broker || (m.enabled ? "Not connected. Set MQTT_HOST, or MQTT_ENABLED=false." : "Off (MQTT_ENABLED)"), m.broker ? "connected" : "", !!m.broker);
   $("conns").innerHTML = mqtt + board.peers.map((p) => item(p.info.app, `"${p.info.name}" · version ${p.info.version}`, p.online ? "online" : "offline", p.online)).join("");
@@ -286,18 +291,20 @@ function saveBoard(settings) {
 async function loadPhones() {
   try {
     const list = await call("/api/phones");
-    $("phones").innerHTML = list.map((p) => item(p.name, p.connected ? "Connected" : "Not connected", "", false,
-      `<button onclick="removePhone('${esc(p.address)}', '${esc(p.name).replace(/'/g, "\\'")}')">Remove</button>`)).join("")
-      || `<p class="muted">No phones yet.</p>`;
+    const a = (p, action, text, label = text) => `<button class="big" onclick="phone('${esc(p.address)}', '${action}')" aria-label="${label}">${text}</button>`;
+    $("phones").innerHTML = list.map((p) => item(p.name, p.address.toUpperCase(), "", false, `<div class="row">
+      ${p.connected ? `<span class="badge on">connected</span>${a(p, "disconnect", "Disconnect")}` : a(p, "connect", "Connect")}${a(p, "remove", "&#x2715;", "Remove")}</div>`)).join("")
+      || `<p class="muted">No paired phones yet.</p>`;
   } catch (e) { fail(e); }
 }
 
-function removePhone(address, name) {
-  if (confirm(`Remove ${name}? It must pair again to work as a remote or play music.`)) post(`/api/phones/${address}/remove`).then(loadPhones, fail);
+function phone(address, action) {
+  if (action === "remove" && !confirm("Remove this phone? It must pair again to work as a remote or play music.")) return;
+  post(`/api/phones/${address}/${action}`).then(() => setTimeout(loadPhones, 500), fail);
 }
 
 function pair() {
-  post("/api/pair").then(() => { say("Pairing is open. Pick this board in the phone's Bluetooth settings."); load(); }, fail);
+  post(board?.pairing_secs_left ? "/api/pair/cancel" : "/api/pair").then(load, fail);
 }
 
 // Links from other apps point at a port: /#cec1.
