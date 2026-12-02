@@ -56,6 +56,11 @@ pub struct Sessions {
 }
 
 impl Sessions {
+    /// A restore that was stopped half way (the port stopped) can run again.
+    pub fn clear_restoring(&mut self) {
+        self.list.iter_mut().for_each(|s| s.restoring = false);
+    }
+
     pub fn load(path: &Path) -> Sessions {
         Sessions { list: crate::store::load(path).ok().flatten().unwrap_or_default(), dirty: false }
     }

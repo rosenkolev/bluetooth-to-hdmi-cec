@@ -181,7 +181,7 @@ async fn session(app: &Arc<App>) -> zbus::Result<()> {
 /// BlueZ and owns pairing.
 /// Peers are seen through the MQTT of every running port.
 fn speaker_on_this_host(app: &Arc<App>, host: &str) -> Option<String> {
-    app.ports().iter().find_map(|port| {
+    app.ports().iter().filter(|port| port.running()).find_map(|port| {
         port.peers
             .lock()
             .unwrap()
@@ -280,6 +280,7 @@ pub async fn phone_action(app: &App, address: &str, action: &str) -> zbus::Resul
 
 /// Close the pairing window before its time.
 pub async fn stop_pairing(app: &App) {
+    app.pair_gen.fetch_add(1, Ordering::Relaxed);
     if let Ok(conn) = Connection::system().await {
         let adapter = format!("/org/bluez/{}", app.cfg().bluetooth.adapter);
         for prop in ["Discoverable", "Pairable"] {
@@ -294,7 +295,7 @@ async fn pair(app: Arc<App>, conn: Connection, is_default: bool, host: String) {
     let (app, conn) = (&app, &conn);
     if !is_default {
         let speaker = speaker_on_this_host(app, &host);
-        let client = app.mqtt.lock().unwrap().clone();
+        let client = app.keys_port().mqtt.lock().unwrap().clone();
         if let (Some(base), Some(client)) = (speaker, client) {
             log::info!("pairing: asking bluetooth-to-speaker to open its pairing window");
             let _ = client.publish(format!("{base}/cmd/pair"), rumqttc::QoS::AtLeastOnce, false, "").await;
@@ -303,6 +304,7 @@ async fn pair(app: Arc<App>, conn: Connection, is_default: bool, host: String) {
     }
     let cfg = app.cfg();
     let adapter = format!("/org/bluez/{}", cfg.bluetooth.adapter);
+    let window = app.pair_gen.fetch_add(1, Ordering::Relaxed) + 1;
     app.pairing_until.store(now() + cfg.bluetooth.pairing_window_secs, Ordering::Relaxed);
     app.notify();
     for (prop, on) in [("Pairable", true), ("Discoverable", true)] {
@@ -312,6 +314,9 @@ async fn pair(app: Arc<App>, conn: Connection, is_default: bool, host: String) {
     }
     log::info!("pairing window open for {}s", cfg.bluetooth.pairing_window_secs);
     tokio::time::sleep(Duration::from_secs(cfg.bluetooth.pairing_window_secs)).await;
+    if app.pair_gen.load(Ordering::Relaxed) != window {
+        return; // stopped, or a newer window is open
+    }
     for prop in ["Discoverable", "Pairable"] {
         let _ = set_prop(conn, &adapter, prop, false).await;
     }

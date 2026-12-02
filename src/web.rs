@@ -103,6 +103,8 @@ async fn ports(State(board): State<Arc<Board>>) -> Json<serde_json::Value> {
         })
         .collect();
     let main = &board.main;
+    // MQTT and peers are seen through a running port.
+    let live = main.keys_port();
     let cfg = main.cfg();
     let pairing = main.pairing_until.load(std::sync::atomic::Ordering::Relaxed);
     Json(json!({
@@ -111,11 +113,11 @@ async fn ports(State(board): State<Arc<Board>>) -> Json<serde_json::Value> {
         "ports": ports,
         "pairing_secs_left": pairing.saturating_sub(crate::app::now()),
         "keys_port": main.keys_port().hdmi + 1,
-        "mqtt": { "enabled": cfg.mqtt.enabled, "broker": main.mqtt_broker.lock().unwrap().clone() },
+        "mqtt": { "enabled": cfg.mqtt.enabled, "broker": live.mqtt_broker.lock().unwrap().clone() },
         "bluetooth_adapter": cfg.bluetooth.adapter,
         "bt_name_env": std::env::var("BT_NAME").is_ok_and(|v| !v.trim().is_empty()),
         "password": !cfg.http.token.is_empty(),
-        "peers": main.peers.lock().unwrap().values().cloned().collect::<Vec<_>>(),
+        "peers": live.peers.lock().unwrap().values().cloned().collect::<Vec<_>>(),
     }))
 }
 
@@ -136,6 +138,9 @@ async fn set_enabled(State(board): State<Arc<Board>>, Path(id): Path<String>, Js
     let mut new = (*old).clone();
     new.cec.enabled = req.enabled;
     let reply = save_port(app, new).await;
+    if !reply.status().is_success() {
+        return reply;
+    }
     if req.enabled {
         app.start();
     } else {
@@ -154,9 +159,11 @@ async fn save_port(app: &Arc<App>, new: Config) -> Response {
         serde_json::to_value(crate::config::CecConfig { report_events: true, enabled: true, ..c.clone() }).ok()
     };
     let reopen = cec(&new.cec) != cec(&app.cfg().cec);
+    let old = app.cfg();
     app.set_cfg(new);
     let writer = app.clone();
     if !tokio::task::spawn_blocking(move || writer.save_config()).await.unwrap_or(false) {
+        app.set_cfg((*old).clone());
         return refused("Cannot write the settings file");
     }
     app.model.lock().unwrap().catalog_dirty = true; // names, key buttons

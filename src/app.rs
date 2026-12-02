@@ -85,6 +85,10 @@ pub struct App {
     pub mqtt_broker: Mutex<Option<String>>,
     /// The port's tasks (CEC, sessions, MQTT and theirs): stopped when it is disabled.
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
+    /// Set by start(), cleared by stop().
+    started: std::sync::atomic::AtomicBool,
+    /// Each pairing window gets a number; a newer window or a stop ends the older one.
+    pub pair_gen: AtomicU64,
     /// Every port's gateway, set once the web server starts.
     pub board: std::sync::OnceLock<Vec<Arc<App>>>,
     pub published: Mutex<crate::mqtt::Published>,
@@ -126,6 +130,8 @@ impl App {
             mqtt: Mutex::new(None),
             mqtt_broker: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
+            started: std::sync::atomic::AtomicBool::new(false),
+            pair_gen: AtomicU64::new(0),
             board: std::sync::OnceLock::new(),
             published: Mutex::default(),
             hdmi,
@@ -147,12 +153,12 @@ impl App {
 
     /// The port's tasks run.
     pub fn running(&self) -> bool {
-        self.tasks.lock().unwrap().iter().any(|t| !t.is_finished())
+        self.started.load(Ordering::Relaxed)
     }
 
     /// Open the adapter and start the port: CEC, sessions and MQTT.
     pub fn start(self: &Arc<Self>) {
-        if self.running() {
+        if self.started.swap(true, Ordering::Relaxed) {
             return;
         }
         {
@@ -173,9 +179,14 @@ impl App {
     /// Stop the port and close its adapter. `retire`: also remove its Home Assistant entities
     /// and announcement from the broker (the port is disabled).
     pub fn stop(self: &Arc<Self>, retire: bool) {
+        self.started.store(false, Ordering::Relaxed);
         for task in self.tasks.lock().unwrap().drain(..) {
             task.abort();
         }
+        // Aborted tasks leave no marks: peers are seen again over MQTT, and delayed restores
+        // are scheduled again from sessions.json when the port starts.
+        self.peers.lock().unwrap().clear();
+        self.sessions.lock().unwrap().clear_restoring();
         crate::cec::bus::close(self);
         *self.mqtt.lock().unwrap() = None;
         *self.mqtt_broker.lock().unwrap() = None;

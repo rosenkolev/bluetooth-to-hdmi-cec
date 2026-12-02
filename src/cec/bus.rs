@@ -208,6 +208,8 @@ pub fn close(app: &App) {
         let _ = adapter.claim("", &[]);
     }
     app.bus.monitor_started.store(false, Ordering::Relaxed);
+    // Probes stopped half way: their addresses can be probed again.
+    app.bus.probing.lock().unwrap().clear();
     app.model.lock().unwrap().own_las.clear();
 }
 

@@ -18,20 +18,8 @@ const RETAINED_WINDOW: Duration = Duration::from_secs(3);
 /// Supervisor, where Mosquitto may be installed later, so keep asking. None: MQTT is off.
 async fn broker(app: &App) -> Option<MqttConfig> {
     loop {
-        let cfg = app.cfg();
-        let default_host = cfg.mqtt.host == MqttConfig::default().host;
-        if cfg.mqtt.enabled && !default_host {
-            return Some(cfg.mqtt.clone());
-        }
-        if let Some(m) = tokio::task::spawn_blocking(supervisor_mqtt).await.ok().flatten() {
-            log::info!("mqtt: using the broker from the Home Assistant Supervisor");
-            return Some(MqttConfig { enabled: true, discovery_prefix: cfg.mqtt.discovery_prefix.clone(), ..m });
-        }
-        if !cfg.mqtt.enabled {
-            return None;
-        }
-        if std::env::var("SUPERVISOR_TOKEN").is_err() {
-            return Some(cfg.mqtt.clone());
+        if let Ok(found) = find_broker(app).await {
+            return found;
         }
         app.set_problem(
             Problem::new(
@@ -44,6 +32,26 @@ async fn broker(app: &App) -> Option<MqttConfig> {
         );
         tokio::time::sleep(Duration::from_secs(60)).await;
     }
+}
+
+/// One look for the broker. Err: none yet (a Home Assistant app without Mosquitto).
+async fn find_broker(app: &App) -> Result<Option<MqttConfig>, ()> {
+    let cfg = app.cfg();
+    let default_host = cfg.mqtt.host == MqttConfig::default().host;
+    if cfg.mqtt.enabled && !default_host {
+        return Ok(Some(cfg.mqtt.clone()));
+    }
+    if let Some(m) = tokio::task::spawn_blocking(supervisor_mqtt).await.ok().flatten() {
+        log::info!("mqtt: using the broker from the Home Assistant Supervisor");
+        return Ok(Some(MqttConfig { enabled: true, discovery_prefix: cfg.mqtt.discovery_prefix.clone(), ..m }));
+    }
+    if !cfg.mqtt.enabled {
+        return Ok(None);
+    }
+    if std::env::var("SUPERVISOR_TOKEN").is_err() {
+        return Ok(Some(cfg.mqtt.clone()));
+    }
+    Err(())
 }
 
 fn connect(app: &App, mqtt: &MqttConfig) -> (AsyncClient, EventLoop) {
@@ -122,11 +130,8 @@ pub async fn run(app: Arc<App>) {
 /// A port that is turned off: remove what an earlier run left on the broker (its peer
 /// announcement, state and Home Assistant entities), then disconnect.
 pub async fn retire(app: Arc<App>) {
-    let cfg = app.cfg();
-    if !cfg.mqtt.enabled {
-        return;
-    }
-    let (client, mut eventloop) = connect(&app, &cfg.mqtt);
+    let Ok(Some(mqtt)) = find_broker(&app).await else { return };
+    let (client, mut eventloop) = connect(&app, &mqtt);
     let base = app.base.clone();
     let mut found: HashSet<String> = HashSet::new();
     let deadline = tokio::time::sleep(RETAINED_WINDOW * 2);
@@ -136,7 +141,7 @@ pub async fn retire(app: Arc<App>) {
             _ = &mut deadline => break,
             ev = eventloop.poll() => match ev {
                 Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                    let _ = client.subscribe(own_discovery(&app, &cfg.mqtt.discovery_prefix), QoS::AtMostOnce).await;
+                    let _ = client.subscribe(own_discovery(&app, &mqtt.discovery_prefix), QoS::AtMostOnce).await;
                 }
                 Ok(Event::Incoming(Packet::Publish(p))) if p.retain && !p.payload.is_empty() => {
                     found.insert(p.topic.clone());
