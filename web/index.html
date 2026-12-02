@@ -34,39 +34,64 @@
   .form .hint { grid-column: 2; margin-top: -6px; font-size: 13px; }
   .form input[type=text], .form input[type=number], .form input[type=password], .form select { width: 100%; }
   .form input[type=checkbox] { justify-self: start; width: 18px; height: 18px; }
+  .form .row label { display: flex; gap: 6px; align-items: center; }
   @media (max-width: 520px) { .form { grid-template-columns: 1fr; } .form .hint { grid-column: 1; } }
+  details > summary { cursor: pointer; color: var(--accent); margin: 4px 0 10px; }
+  details.card > summary { color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; font-size: 15px; margin: 0; }
+  details.card[open] > summary { margin-bottom: 10px; }
+  h3 { font-size: 14px; margin: 12px 0 4px; }
+  ol { margin: 4px 0 10px; padding-left: 22px; }
+  p { margin: 0 0 10px; }
+  [hidden] { display: none !important; }
 </style>
 </head>
 <body>
 <main>
   <h1 id="name">HDMI-CEC gateway</h1>
   <div class="muted" id="sub"></div>
-  <section class="card"><h2>HDMI ports</h2><div id="ports"></div></section>
   <div id="problems"></div>
+  <section class="card"><h2>HDMI ports</h2><div id="ports"></div></section>
   <section class="card"><h2>Devices</h2><div id="devices">Loading...</div></section>
-  <section class="card"><h2>Learn an input</h2>
-    <p class="muted">Select the input on the receiver by hand, then press Learn. For an analog input, pick its number and test it first.</p>
-    <div class="row">
-      <input id="learnName" placeholder="Name, e.g. Speaker DAC">
-      <button onclick="learn()">Learn current HDMI source</button>
-      <select id="inputNo"></select>
-      <button onclick="testInput()">Test</button>
-      <button onclick="learn(true)">Keep this analog input</button>
+  <section class="card"><h2>Add an input</h2>
+    <p class="muted">Most devices show up by themselves. Add an input only when it is missing from the source list:
+      a device without HDMI-CEC, or an analog or optical input of the receiver. Then Home Assistant and
+      bluetooth-to-speaker can switch to it by name.</p>
+    <div class="form">
+      <label for="learnName">Name</label><input id="learnName" placeholder="e.g. Turntable" autocomplete="off">
+      <span>Connected to</span>
+      <div class="row">
+        <label><input type="radio" name="learnKind" value="hdmi" checked onchange="learnKind()"> HDMI</label>
+        <label><input type="radio" name="learnKind" value="analog" onchange="learnKind()"> Analog or optical, on the receiver</label>
+      </div>
+    </div>
+    <div id="learnHdmi">
+      <ol><li>With the TV or receiver remote, switch to that input.</li><li>Press <b>Add current input</b>.</li></ol>
+      <div class="row"><button class="primary" onclick="learn()">Add current input</button><span class="muted learned"></span></div>
+    </div>
+    <div id="learnAnalog" hidden>
+      <ol><li>Pick the input number and press <b>Try</b>. The receiver switches to it.</li><li>When you hear the right device, press <b>Add this input</b>.</li></ol>
+      <div class="row"><label for="inputNo">Input</label><select id="inputNo"></select><button onclick="testInput()">Try</button>
+        <button class="primary" onclick="learn(true)">Add this input</button><span class="muted learned"></span></div>
     </div>
   </section>
-  <section class="card"><h2>Sessions and peers</h2><div id="sessions"></div><div id="peers"></div></section>
-  <section class="card"><h2>Pairing</h2><div class="row"><button onclick="boardPost('/api/pair')">Pair a phone</button><span id="pairing" class="muted"></span></div></section>
-  <section class="card"><h2>Events</h2><div id="log"></div></section>
-  <section class="card"><h2>Port settings</h2>
-    <p class="muted">For the HDMI port selected above. Settings that are not here stay as they are in the port's <code>config.json</code>.</p>
-    <form id="portForm" class="form" onsubmit="saveSettings('port'); return false"></form>
-    <div class="row"><button class="primary" onclick="saveSettings('port')">Save port settings</button><span id="portSaved" class="muted"></span></div>
+  <section class="card"><h2>Phones</h2>
+    <p class="muted">Pair a phone, then use a Bluetooth keyboard app on it as a TV remote.</p>
+    <div class="row"><button onclick="boardPost('/api/pair')">Pair a phone</button><span id="pairing" class="muted"></span></div>
+  </section>
+  <section class="card"><h2 id="portTitle">Port settings</h2>
+    <div id="portForm"></div>
+    <div class="row"><button class="primary" onclick="saveSettings('port')">Save</button><span id="portSaved" class="muted"></span></div>
   </section>
   <section class="card"><h2>Board settings</h2>
-    <p class="muted">For every port. Settings that are not here stay as they are in <code>/data/config.json</code>.</p>
-    <form id="boardForm" class="form" onsubmit="saveSettings('board'); return false"></form>
-    <div class="row"><button class="primary" onclick="saveSettings('board')">Save board settings</button><span id="boardSaved" class="muted"></span></div>
+    <p class="muted">For every HDMI port.</p>
+    <div id="boardForm"></div>
+    <div class="row"><button class="primary" onclick="saveSettings('board')">Save</button><span id="boardSaved" class="muted"></span></div>
   </section>
+  <details class="card"><summary>Activity</summary>
+    <h3>Apps</h3><div id="peers"></div>
+    <h3>Sessions</h3><div id="sessions"></div>
+    <h3>Events</h3><div id="log"></div>
+  </details>
 </main>
 <script>
 // Board calls are under /api; each HDMI port's calls under /cecN/api (N from 0).
@@ -192,6 +217,8 @@ async function load() {
       const wanted = board.ports.find((p) => p.id === location.hash.slice(1));
       return pick((wanted || board.ports.find((p) => p.enabled) || board.ports[0]).id);
     }
+    const current = board.ports.find((p) => p.id === port);
+    document.getElementById("portTitle").textContent = `Port settings: HDMI ${current.hdmi}`;
     const asking = port;
     const state = await (await call("/api/state")).json();
     if (asking !== port) return; // switched ports meanwhile
@@ -208,13 +235,33 @@ async function load() {
     ? snap.sessions.map((s) => `<div>${esc(s.owner)} / ${esc(s.name)}: ${s.held.map((h) => `${esc(h.device)}.${esc(h.field)}${h.taken_over ? " (taken over)" : ""}`).join(", ")}</div>`).join("")
     : `<div class="muted">No open sessions.</div>`;
   document.getElementById("peers").innerHTML = snap.peers.map((p) =>
-    `<div>${esc(p.info.name)} <span class="muted">${esc(p.info.app)}</span> <span class="badge ${p.online ? "on" : "off"}">${p.online ? "online" : "offline"}</span></div>`).join("");
+    `<div>${esc(p.info.name)} <span class="muted">${esc(p.info.app)}</span> <span class="badge ${p.online ? "on" : "off"}">${p.online ? "online" : "offline"}</span></div>`).join("")
+    || `<div class="muted">No other apps.</div>`;
 }
 
-function learn(analog) {
-  const name = document.getElementById("learnName").value || undefined;
+function learnKind() {
+  const analog = document.querySelector("input[name=learnKind]:checked").value === "analog";
+  document.getElementById("learnHdmi").hidden = analog;
+  document.getElementById("learnAnalog").hidden = !analog;
+}
+
+function learned(text) {
+  document.querySelectorAll(".learned").forEach((el) => { el.textContent = text; });
+}
+
+async function learn(analog) {
+  const field = document.getElementById("learnName");
+  const name = field.value.trim();
+  if (!name) { learned("Enter a name first."); field.focus(); return; }
   const target = analog ? { device: "audio", name, audio_input: "input:" + document.getElementById("inputNo").value } : { device: "audio", name };
-  post("/api/cmd", { id: "web-" + Date.now(), from: "web", action: "learn_input", targets: [target] }).then(show, report);
+  try {
+    const r = await post("/api/cmd", { id: "web-" + Date.now(), from: "web", action: "learn_input", targets: [target] });
+    const bad = r?.results?.find((x) => !x.ok);
+    if (bad) { learned(""); alert(bad.message || bad.error); return; }
+    field.value = "";
+    learned(`Added "${name}".`);
+    load();
+  } catch (e) { report(e); }
 }
 
 function testInput() {
@@ -230,68 +277,82 @@ function forget(id) {
   if (confirm("Forget this device? Its Home Assistant entities are removed.")) post(`/api/devices/${id}/forget`).then(load, report);
 }
 
-// Settings forms: [path in config.json, label, kind, options or hint]. Fields not listed
-// keep their value: the form edits the loaded settings and sends all of them back.
+// Settings forms. A field: [path in config.json, label, kind, hint, options]; "h3" starts a
+// group, "more" puts the fields after it under "More settings". Fields not listed keep
+// their value (config.json): the form edits the loaded settings and sends all of them back.
+const DEVICE_TYPES = [["playback", "Player"], ["recorder", "Recorder"], ["tuner", "Tuner"]];
 const PORT_FIELDS = [
-  ["name", "Gateway name", "text"],
-  ["cec.osd_name", "Name on the TV", "text", "14 characters at most. Empty: the gateway name."],
-  ["cec.device_type", "Shows up as", "select", ["playback", "recorder", "tuner"]],
-  ["cec.audio_system", "Act as audio system", "check", "TV volume keys reach the speaker. The TV mutes its own speakers."],
-  ["cec.physical_address", "HDMI address when none", "text", "Used while the adapter has none (TV off), e.g. 2.0.0.0. Empty: from the TV."],
-  ["cec.power_poll", "Poll power of", "list", "Device ids, comma separated."],
-  ["cec.power_poll_secs", "Poll every (s)", "number"],
-  ["cec.allow_raw", "Allow raw CEC frames", "check", "For debugging."],
-  ["ha.key_buttons", "Home Assistant key buttons", "list", "Remote keys, comma separated."],
+  ["name", "Name", "text", "Shown in Home Assistant and other apps."],
+  ["cec.audio_system", "TV volume keys control the speaker", "check", "The board acts as the audio system. The TV mutes its own speakers."],
+  ["more"],
+  ["cec.osd_name", "Name on the TV", "text", "14 characters at most. Empty: the name above."],
+  ["cec.device_type", "Shows up on the TV as", "select", "", DEVICE_TYPES],
+  ["cec.physical_address", "HDMI address while the TV is off", "text", "For example 2.0.0.0. Empty: ask the TV."],
+  ["cec.power_poll_secs", "Check power every (seconds)", "number"],
 ];
 const BOARD_FIELDS = [
   ["h3", "MQTT"],
-  ["mqtt.enabled", "Enabled", "check"],
-  ["mqtt.host", "Broker host", "text", "MQTT_HOST, MQTT_PORT, MQTT_USERNAME and MQTT_PASSWORD in the compose file win over these."],
+  ["mqtt.enabled", "Use MQTT", "check", "For Home Assistant and bluetooth-to-speaker. As a Home Assistant app the broker is found by itself."],
+  ["mqtt.host", "Broker host", "text", "A broker on this host is host.docker.internal. MQTT_HOST and the other MQTT_ variables win over these."],
   ["mqtt.port", "Port", "number"],
   ["mqtt.username", "User", "text"],
   ["mqtt.password", "Password", "password"],
-  ["mqtt.discovery_prefix", "Discovery prefix", "text"],
   ["h3", "Bluetooth"],
-  ["bluetooth.agent", "Pairing agent", "select", ["auto", "default", "passive", "off"]],
-  ["bluetooth.pairing_window_secs", "Pairing window (s)", "number"],
-  ["bluetooth.adapter", "Adapter", "text"],
-  ["h3", "Phone keys"],
-  ["hid.enabled", "Read phone keys", "check"],
-  ["hid.target", "Keys go to", "text", "A device id, or \"source\" for the current source."],
-  ["h3", "Web UI"],
-  ["http.token", "API token", "password", "Empty: no login. This browser keeps the new token."],
+  ["bluetooth.name", "Bluetooth name", "text", "Name phones see. With bluetooth-to-speaker on this host, use the same name. Empty: keep the host's name."],
+  ["hid.keys", "Phone keys control", "select", "Keys of the Bluetooth keyboard app on a paired phone.", [["off", "Nothing"], ["tv", "TV"], ["source", "Current source"]]],
+  ["h3", "This page"],
+  ["http.token", "Access token", "password", "Asked once in each browser. Empty: anyone on the network can open this page."],
+  ["more"],
+  ["mqtt.discovery_prefix", "Home Assistant discovery prefix", "text"],
   ["http.allowed_hosts", "Extra host names", "list", "Besides IP addresses, localhost and *.local; comma separated."],
 ];
 const settings = { port: null, board: null };
 
-const getPath = (o, p) => p.split(".").reduce((v, k) => (v == null ? v : v[k]), o);
+// "hid.keys" is hid.enabled and hid.target in one choice.
+function getPath(o, p) {
+  if (p === "hid.keys") return o.hid?.enabled ? o.hid.target : "off";
+  return p.split(".").reduce((v, k) => (v == null ? v : v[k]), o);
+}
 function setPath(o, p, value) {
+  if (p === "hid.keys") {
+    o.hid.enabled = value !== "off";
+    if (value !== "off") o.hid.target = value;
+    return;
+  }
   const keys = p.split(".");
   const last = keys.pop();
   keys.reduce((v, k) => (v[k] ??= {}), o)[last] = value;
 }
 
 function renderForm(id, fields, cfg) {
-  document.getElementById(id).innerHTML = fields.map(([path, label, kind, extra], i) => {
-    if (path === "h3") return `<h3>${esc(label)}</h3>`;
+  const parts = [[]];
+  fields.forEach(([path, label, kind, hint, options], i) => {
+    const out = parts[parts.length - 1];
+    if (path === "more") return parts.push([]);
+    if (path === "h3") return out.push(`<h3>${esc(label)}</h3>`);
     const v = getPath(cfg, path);
     const fid = `${id}-${i}`;
     let input;
     if (kind === "check") input = `<input type="checkbox" id="${fid}" ${v ? "checked" : ""}>`;
-    else if (kind === "select") input = `<select id="${fid}">${extra.map((o) => `<option ${o === v ? "selected" : ""}>${esc(o)}</option>`).join("")}</select>`;
-    else {
+    else if (kind === "select") {
+      // Keep a value the list does not have (set in config.json).
+      const list = options.some(([o]) => o === v) || v == null ? options : [...options, [v, v]];
+      input = `<select id="${fid}">${list.map(([o, text]) => `<option value="${esc(o)}" ${o === v ? "selected" : ""}>${esc(text)}</option>`).join("")}</select>`;
+    } else {
       const value = kind === "list" ? (v || []).join(", ") : v ?? "";
       input = `<input type="${kind === "list" ? "text" : kind}" id="${fid}" value="${esc(value)}" autocomplete="off">`;
     }
-    const hint = kind !== "select" && extra ? `<div class="hint muted">${esc(extra)}</div>` : "";
-    return `<label for="${fid}">${esc(label)}</label>${input}${hint}`;
-  }).join("");
+    out.push(`<label for="${fid}">${esc(label)}</label>${input}${hint ? `<div class="hint muted">${esc(hint)}</div>` : ""}`);
+  });
+  const [main, more] = parts;
+  document.getElementById(id).innerHTML = `<div class="form">${main.join("")}</div>`
+    + (more ? `<details><summary>More settings</summary><div class="form">${more.join("")}</div></details>` : "");
 }
 
 function readForm(id, fields, cfg) {
   const out = structuredClone(cfg);
   fields.forEach(([path, , kind], i) => {
-    if (path === "h3") return;
+    if (path === "h3" || path === "more") return;
     const el = document.getElementById(`${id}-${i}`);
     const value = kind === "check" ? el.checked
       : kind === "number" ? Number(el.value)

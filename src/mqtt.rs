@@ -14,30 +14,34 @@ use std::time::{Duration, Instant};
 /// no longer offered are removed then.
 const RETAINED_WINDOW: Duration = Duration::from_secs(3);
 
-/// The broker: from the settings, else (as a Home Assistant app) from the Supervisor, where
-/// Mosquitto may be installed later, so keep asking. None: no broker.
+/// The broker: from the settings. As a Home Assistant app with the default host, from the
+/// Supervisor, where Mosquitto may be installed later, so keep asking. None: MQTT is off.
 async fn broker(app: &App) -> Option<MqttConfig> {
     loop {
         let cfg = app.cfg();
-        if cfg.mqtt.enabled {
+        let default_host = cfg.mqtt.host == MqttConfig::default().host;
+        if cfg.mqtt.enabled && !default_host {
             return Some(cfg.mqtt.clone());
         }
         if let Some(m) = tokio::task::spawn_blocking(supervisor_mqtt).await.ok().flatten() {
             log::info!("mqtt: using the broker from the Home Assistant Supervisor");
             return Some(MqttConfig { enabled: true, discovery_prefix: cfg.mqtt.discovery_prefix.clone(), ..m });
         }
+        if !cfg.mqtt.enabled {
+            return None;
+        }
+        if std::env::var("SUPERVISOR_TOKEN").is_err() {
+            return Some(cfg.mqtt.clone());
+        }
         app.set_problem(
             Problem::new(
                 "mqtt",
                 Level::Info,
-                "No MQTT broker",
+                "MQTT broker not found",
                 "Home Assistant entities and the link with bluetooth-to-speaker need an MQTT broker.",
             )
-            .fix(&["# Home Assistant: install the Mosquitto app and the MQTT integration", "# else set MQTT_HOST"]),
+            .fix(&["# Home Assistant: install the Mosquitto app and the MQTT integration"]),
         );
-        if std::env::var("SUPERVISOR_TOKEN").is_err() {
-            return None;
-        }
         tokio::time::sleep(Duration::from_secs(60)).await;
     }
 }
@@ -81,13 +85,42 @@ pub async fn run(app: Arc<App>) {
             }
             Ok(_) => {}
             Err(e) => {
-                app.set_problem(Problem::new(
-                    "mqtt",
-                    Level::Warning,
-                    "Cannot reach the MQTT broker",
-                    format!("{}:{}: {e}. Home Assistant and the peer link do not work.", mqtt.host, mqtt.port),
-                ));
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                log::debug!("mqtt: {e}");
+                let auth = matches!(
+                    &e,
+                    rumqttc::ConnectionError::ConnectionRefused(
+                        rumqttc::ConnectReturnCode::BadUserNamePassword | rumqttc::ConnectReturnCode::NotAuthorized
+                    )
+                );
+                // MQTT is on by default: no broker is a normal setup, not an error.
+                let (level, title, fix, wait) = if auth {
+                    (
+                        Level::Warning,
+                        "MQTT broker refuses the login",
+                        "# web UI: Board settings > MQTT: check the user and password",
+                        5,
+                    )
+                } else {
+                    (
+                        Level::Info,
+                        "MQTT broker not found",
+                        "# web UI: Board settings > MQTT: set the broker host and port, or turn MQTT off",
+                        30,
+                    )
+                };
+                app.set_problem(
+                    Problem::new(
+                        "mqtt",
+                        level,
+                        title,
+                        format!(
+                            "{}:{}: {e}. Home Assistant entities and the link with bluetooth-to-speaker need an MQTT broker (for example Mosquitto).",
+                            mqtt.host, mqtt.port
+                        ),
+                    )
+                    .fix(&[fix]),
+                );
+                tokio::time::sleep(Duration::from_secs(wait)).await;
             }
         }
     }

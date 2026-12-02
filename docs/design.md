@@ -467,7 +467,7 @@ The right command depends on the setup. The speaker's UI shows the choices that 
 | B, power only | `{"device":"audio","power":"on"}` | User picks the input once by hand; many receivers remember it |
 | C | `{"device":"audio","power":"on"}`, `{"device":"bus","source":"hdmi:2.0.0.0"}` | Source learned once |
 
-**Learn** (`learn_input`, or the button in the gateway UI): the user selects the input on the receiver by hand and presses **Learn**. The gateway sends Request Active Source. If a device answers, the answer becomes a named `source` option. If none answers (analog input), the UI offers to try 0x6A with input numbers 1 to 8 and keeps the one that works as an `audio_input` option. If none works, the receiver has `power` but that input cannot be selected over CEC; the consumer UI says so.
+**Learn** (`learn_input`, or **Add an input** in the gateway UI): the user selects the input on the receiver by hand and presses **Add current input**. The gateway sends Request Active Source. If a device answers, the answer becomes a named `source` option. If none answers (analog input), the UI offers to try 0x6A with input numbers 1 to 8 and keeps the one that works as an `audio_input` option. If none works, the receiver has `power` but that input cannot be selected over CEC; the consumer UI says so.
 
 ### 8.6 Virtual audio system (TV volume keys to the speaker)
 

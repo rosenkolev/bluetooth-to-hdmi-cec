@@ -1,4 +1,4 @@
-# Bluetooth to HDMI-CEC
+# Bluetooth to HDMI-CEC (MQTT support)
 
 <img src="docs/images/icon.png" alt="" width="96" align="right">
 
@@ -21,6 +21,8 @@ interested what happens on the HDMI bus.
   still as it left it. It never wakes the TV while restoring.
 - **Vendor quirks** for Samsung, LG and others, and a virtual audio system that sends TV
   volume keys to the speaker.
+- **Light and small.** One container of about 12 MB that uses about 2 MB of memory and almost
+  no CPU.
 
 The design, the protocol and the reasons behind them are in [docs/design.md](docs/design.md).
 
@@ -48,6 +50,18 @@ the MQTT broker in **Board settings**, or `MQTT_HOST` in the compose file.
 ### CasaOS and Docker Apps
 
 The app is in the [rosenkolev app store](https://github.com/rosenkolev/app-store).
+
+## With bluetooth-to-speaker on the same host
+
+Both apps use the host's Bluetooth adapter, so phones see one device for audio and keys.
+
+- Set `BT_NAME` on bluetooth-to-speaker only, for example `My NAS`. Leave **Bluetooth name**
+  empty here: the gateway then keeps the speaker's name. Set it here only when the gateway
+  runs without the speaker.
+- Pairing goes through the speaker: **Pair a phone** here opens the speaker's pairing window.
+- Both apps use the same MQTT broker and the same variables (`MQTT_HOST`, `MQTT_PORT`,
+  `MQTT_USERNAME`, `MQTT_PASSWORD`, `BT_ADAPTER`, `PUID`, `PGID`). MQTT is on by default in
+  both, so they find each other without extra settings.
 
 ## Hardware
 

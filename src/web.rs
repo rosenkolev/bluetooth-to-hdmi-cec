@@ -396,6 +396,16 @@ async fn put_board_config(State(board): State<Arc<Board>>, Json(mut new): Json<C
         app.set_cfg(cfg);
         app.notify();
     }
+    if new.bluetooth.name != old.bluetooth.name {
+        let app = board.main.clone();
+        tokio::spawn(async move {
+            if let Ok(conn) = zbus::Connection::system().await {
+                if let Err(e) = crate::bluez::set_name(&app, &conn).await {
+                    log::warn!("bluetooth name: {e}");
+                }
+            }
+        });
+    }
     Json(json!({ "ok": true, "restart_needed": restart_needed })).into_response()
 }
 

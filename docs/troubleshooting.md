@@ -55,5 +55,7 @@ driver supports it).
 
 ## No Home Assistant entities
 
-Install the Mosquitto app and the MQTT integration, then restart this app. Outside Home
-Assistant, set the broker in the web UI (**Board settings > MQTT**) or `MQTT_HOST`.
+MQTT is on by default. "MQTT broker not found" means no broker answers. Install the
+Mosquitto app and the MQTT integration, then restart this app. Outside Home Assistant, set
+the broker in the web UI (**Board settings > MQTT**) or `MQTT_HOST`. Without Home Assistant
+or bluetooth-to-speaker, turn **Use MQTT** off.
