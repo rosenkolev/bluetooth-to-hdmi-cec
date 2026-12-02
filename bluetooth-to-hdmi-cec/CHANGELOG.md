@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 - New web page: devices per HDMI port (tabs only with more than one port), phones, settings,
   connections and diagnostics. Every change is saved at once.
