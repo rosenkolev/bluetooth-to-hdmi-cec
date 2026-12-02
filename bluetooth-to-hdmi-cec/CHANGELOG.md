@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0
+
+- MQTT is on by default. Without a broker the web UI shows "MQTT broker not found" and the
+  app keeps trying; a refused login is a warning.
+- Fewer settings in the web UI: the common ones first, the rest under "More settings" or in
+  `config.json`. Phone keys are one choice (nothing, TV, current source).
+- New page order: problems, ports, devices, inputs, phones, settings; activity (apps,
+  sessions, events) is folded away.
+- "Learn an input" is now "Add an input", with steps for HDMI and for analog or optical
+  inputs of the receiver.
+- Bluetooth name (`BT_NAME`, as in bluetooth-to-speaker). Empty: the name is left as it is.
+- `GATEWAY_NAME` is now `CEC_NAME`.
+
 ## 0.2.2
 
 - Web UI: board settings (MQTT, Bluetooth, phone keys, API token, host names) and settings

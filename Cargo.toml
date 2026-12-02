@@ -3,7 +3,7 @@ members = [".", "crates/peerlink"]
 
 [package]
 name = "bluetooth-to-hdmi-cec"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 description = "Bluetooth <-> HDMI-CEC <-> MQTT gateway: control TVs and receivers from phones, Home Assistant and bluetooth-to-speaker"
 license = "MIT"
