@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.1
+
+- The Bluetooth name is the adapter's: the web UI shows it with a **Change** button, and
+  bluetooth-to-speaker shows the same one. `BT_NAME` and `bluetooth.name` are gone.
+
 ## 0.4.0
 
 - New web page: devices per HDMI port (tabs only with more than one port), phones, settings,
