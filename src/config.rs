@@ -76,9 +76,6 @@ pub struct HidConfig {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BluetoothConfig {
-    /// Bluetooth name phones see (the adapter's alias). Empty: left as it is. Use the same
-    /// name as bluetooth-to-speaker on the same host: phones see one device.
-    pub name: String,
     pub adapter: String,
     /// auto, default, passive or off (see design 11.4).
     pub agent: String,
@@ -110,12 +107,7 @@ impl Default for Config {
             http: HttpConfig { port: 8781, token: String::new(), allowed_hosts: Vec::new() },
             cec: CecConfig::default(),
             hid: HidConfig::default(),
-            bluetooth: BluetoothConfig {
-                name: String::new(),
-                adapter: "hci0".into(),
-                agent: "auto".into(),
-                pairing_window_secs: 120,
-            },
+            bluetooth: BluetoothConfig { adapter: "hci0".into(), agent: "auto".into(), pairing_window_secs: 120 },
             mqtt: MqttConfig::default(),
             ha: HaConfig {
                 key_buttons: ["up", "down", "left", "right", "ok", "back", "home"].map(String::from).to_vec(),
@@ -243,9 +235,6 @@ impl Config {
         if let Some(v) = env("BT_ADAPTER") {
             self.bluetooth.adapter = v;
         }
-        if let Some(v) = env("BT_NAME") {
-            self.bluetooth.name = v;
-        }
         if let Some(v) = env("WEB_PASSWORD") {
             self.http.token = v;
         }
@@ -280,9 +269,6 @@ impl Config {
         if env("BT_ADAPTER") {
             out.bluetooth.adapter = file.bluetooth.adapter.clone();
         }
-        if env("BT_NAME") {
-            out.bluetooth.name = file.bluetooth.name.clone();
-        }
         if env("HTTP_PORT") || env("SUPERVISOR_TOKEN") {
             out.http.port = file.http.port;
         }
@@ -314,7 +300,6 @@ impl Config {
         self.cec.power_poll_secs = self.cec.power_poll_secs.clamp(5, 3600);
         self.cec.settle_secs = self.cec.settle_secs.clamp(1, 120);
         self.bluetooth.pairing_window_secs = self.bluetooth.pairing_window_secs.clamp(10, 600);
-        self.bluetooth.name = self.bluetooth.name.trim().chars().take(248).collect();
         self.name = self.name.trim().chars().take(60).collect();
     }
 

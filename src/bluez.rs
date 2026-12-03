@@ -72,10 +72,6 @@ impl Agent {
 
 pub async fn run(app: Arc<App>) {
     if app.cfg().bluetooth.agent == "off" {
-        // No pairing here, but the name still applies.
-        if let Ok(conn) = Connection::system().await {
-            let _ = set_name(&app, &conn).await;
-        }
         return;
     }
     loop {
@@ -137,9 +133,6 @@ async fn session(app: &Arc<App>) -> zbus::Result<()> {
     let host = machine_id(&conn).await.unwrap_or_default();
     manager("RegisterAgent").await?;
     app.clear_board_problem("bluetooth");
-    if let Err(e) = set_name(app, &conn).await {
-        log::warn!("bluetooth name: {e}");
-    }
     // A restarted bluetoothd has a new bus name and has forgotten the agent.
     let owner = bluez_owner(&conn).await?;
     let mut is_default = false;
@@ -339,21 +332,25 @@ async fn get_prop(conn: &Connection, path: &str, iface: &str, name: &str) -> Opt
     reply.body().deserialize::<OwnedVariant>().ok()
 }
 
-/// The adapter's name (alias), from `bluetooth.name`. Empty: left as it is (set by the host,
-/// or by bluetooth-to-speaker).
-pub async fn set_name(app: &App, conn: &Connection) -> zbus::Result<()> {
-    let cfg = app.cfg();
-    if cfg.bluetooth.name.is_empty() {
-        return Ok(());
-    }
-    let path = format!("/org/bluez/{}", cfg.bluetooth.adapter);
-    let value = Variant::from(cfg.bluetooth.name.as_str());
+/// The adapter's Bluetooth name. It belongs to the adapter (BlueZ keeps it), so
+/// bluetooth-to-speaker shows the same one.
+pub async fn name(app: &App) -> Option<String> {
+    let conn = Connection::system().await.ok()?;
+    let path = format!("/org/bluez/{}", app.cfg().bluetooth.adapter);
+    let value = get_prop(&conn, &path, "org.bluez.Adapter1", "Alias").await?;
+    String::try_from(value).ok()
+}
+
+/// Rename the adapter (the web UI's Change).
+pub async fn rename(app: &App, name: &str) -> zbus::Result<()> {
+    let conn = Connection::system().await?;
+    let path = format!("/org/bluez/{}", app.cfg().bluetooth.adapter);
     conn.call_method(
         Some("org.bluez"),
         path.as_str(),
         Some("org.freedesktop.DBus.Properties"),
         "Set",
-        &("org.bluez.Adapter1", "Alias", value),
+        &("org.bluez.Adapter1", "Alias", Variant::from(name)),
     )
     .await
     .map(|_| ())

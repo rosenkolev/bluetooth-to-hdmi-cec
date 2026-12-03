@@ -47,6 +47,7 @@ pub async fn run(gateways: Vec<Arc<App>>, main: Arc<App>, data_dir: PathBuf, unr
         .route("/api/phones", get(phones))
         .route("/api/phones/{address}/{action}", post(phone_action))
         .route("/api/pair/cancel", post(stop_pairing))
+        .route("/api/bluetooth-name", post(bluetooth_name))
         .with_state(board.clone());
     for app in gateways {
         router = router.nest(&format!("/cec{}", app.hdmi), gateway_routes(app));
@@ -115,7 +116,7 @@ async fn ports(State(board): State<Arc<Board>>) -> Json<serde_json::Value> {
         "keys_port": main.keys_port().hdmi + 1,
         "mqtt": { "enabled": cfg.mqtt.enabled, "broker": live.mqtt_broker.lock().unwrap().clone() },
         "bluetooth_adapter": cfg.bluetooth.adapter,
-        "bt_name_env": std::env::var("BT_NAME").is_ok_and(|v| !v.trim().is_empty()),
+        "bluetooth_name": crate::bluez::name(main).await,
         "password": !cfg.http.token.is_empty(),
         "peers": live.peers.lock().unwrap().values().cloned().collect::<Vec<_>>(),
     }))
@@ -444,16 +445,6 @@ async fn put_board_config(State(board): State<Arc<Board>>, Json(mut new): Json<C
             app.reopen();
         }
     }
-    if new.bluetooth.name != old.bluetooth.name {
-        let app = board.main.clone();
-        tokio::spawn(async move {
-            if let Ok(conn) = zbus::Connection::system().await {
-                if let Err(e) = crate::bluez::set_name(&app, &conn).await {
-                    log::warn!("bluetooth name: {e}");
-                }
-            }
-        });
-    }
     ok()
 }
 
@@ -465,6 +456,18 @@ async fn phone_action(State(board): State<Arc<Board>>, Path((address, action)): 
     match crate::bluez::phone_action(&board.main, &address.to_lowercase(), &action).await {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => refused(&format!("Bluetooth: {e}")),
+    }
+}
+
+/// Rename the Bluetooth adapter; bluetooth-to-speaker shows the new name too.
+async fn bluetooth_name(State(board): State<Arc<Board>>, Json(req): Json<NameReq>) -> Response {
+    let name: String = req.name.trim().chars().take(248).collect();
+    if name.is_empty() {
+        return refused("Enter a name");
+    }
+    match crate::bluez::rename(&board.main, &name).await {
+        Ok(()) => ok(),
         Err(e) => refused(&format!("Bluetooth: {e}")),
     }
 }

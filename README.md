@@ -55,9 +55,8 @@ The app is in the [rosenkolev app store](https://github.com/rosenkolev/app-store
 
 Both apps use the host's Bluetooth adapter, so phones see one device for audio and keys.
 
-- Set `BT_NAME` on bluetooth-to-speaker only, for example `My NAS`. Leave **Bluetooth name**
-  empty here: the gateway then keeps the speaker's name. Set it here only when the gateway
-  runs without the speaker.
+- The Bluetooth name is the adapter's, so both apps show the same one. **Change** on either
+  web page renames it (by default it is the host's name).
 - Pairing goes through the speaker: **Pair a phone** here opens the speaker's pairing window.
 - Both apps use the same MQTT broker and the same variables (`MQTT_HOST`, `MQTT_PORT`,
   `MQTT_USERNAME`, `MQTT_PASSWORD`, `BT_ADAPTER`, `PUID`, `PGID`). MQTT is on by default in

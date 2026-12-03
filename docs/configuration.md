@@ -6,7 +6,7 @@ id, devices and Home Assistant entities. It waits up to a minute for the CEC dri
 any adapter it then stops with a message.
 
 Settings are JSON files in the data folder (`/data`). The web UI changes the common ones:
-**Settings** (gateway name, Bluetooth name, how the board shows up on the TV) with its Save
+**Settings** (gateway name, how the board shows up on the TV) with its Save
 button; **Phone keys control**; and for each HDMI port the **enabled** switch, **Report
 HDMI-CEC actions over MQTT** and **Act as the sound system**, saved at once. Changes apply
 without a restart: disabling a port closes its adapter, and a new name or device type
@@ -40,7 +40,6 @@ Environment values win over `config.json` and are never written to it.
 | `MQTT_ENABLED` | `false` turns MQTT off (no Home Assistant entities, no link with bluetooth-to-speaker). |
 | `MQTT_HOST`, `MQTT_PORT`, `MQTT_USERNAME`, `MQTT_PASSWORD` | Broker. As a Home Assistant app the broker comes from the Supervisor. Empty values count as unset. A broker on the same host is `host.docker.internal` (Docker bridge network). |
 | `BT_ADAPTER` | Bluetooth adapter for pairing, default `hci0`. |
-| `BT_NAME` | Bluetooth name phones see (`bluetooth.name`). Same variable as in bluetooth-to-speaker: give both apps the same name. |
 | `PUID`, `PGID` | User the app runs as after start, default 1000. `RUN_AS_ROOT=1` keeps root. |
 | `RUST_LOG` | `info`, `debug` (shows every CEC frame). |
 
@@ -65,7 +64,6 @@ Environment values win over `config.json` and are never written to it.
 | `hid.target` | `tv` | Device that gets the keys: a device id, or `source` for the current source |
 | `hid.devices` | `[]` | More input devices by Bluetooth address |
 | `hid.keymap` | `{}` | evdev key name to CEC key name, for example `{"KEY_F1": "red"}` |
-| `bluetooth.name` | empty | Bluetooth name phones see. Empty: left as it is (the host's name, or the one bluetooth-to-speaker sets). With both apps on one host, use the same name: phones then see one device for audio and keys. |
 | `bluetooth.agent` | `auto` | Pairing agent: `auto` (steps back when bluetooth-to-speaker runs on this host), `default`, `passive`, `off` |
 | `bluetooth.pairing_window_secs` | 120 | How long the board is visible after "Pair a phone" |
 | `mqtt.enabled` | `true` | Use MQTT (`MQTT_ENABLED`). Without a broker the web UI shows "MQTT broker not found" and the app keeps trying. As a Home Assistant app with the default host, the broker comes from the Supervisor (Mosquitto app). |

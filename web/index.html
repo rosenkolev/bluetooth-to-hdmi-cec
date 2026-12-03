@@ -79,8 +79,9 @@
     <div class="form" style="margin-top:10px">
       <label for="gatewayName">Gateway name</label>
       <div><input id="gatewayName" autocomplete="off"><small id="nameHint"></small></div>
-      <label for="bluetoothName">Bluetooth name</label>
-      <div><input id="bluetoothName" autocomplete="off"><small id="btHint"></small></div>
+      <label>Bluetooth name</label>
+      <div class="row"><b id="bluetoothName"></b><button type="button" onclick="renameBluetooth()">Change</button>
+        <small style="flex-basis:100%">The adapter's name: phones see it, and bluetooth-to-speaker shows the same one.</small></div>
       <label for="deviceType">Shows up on the TV as</label>
       <div><select id="deviceType"><option value="playback">Player</option><option value="recorder">Recorder</option><option value="tuner">Tuner</option></select>
         <small>Change only if the TV hides the board or its menu.</small></div>
@@ -99,7 +100,7 @@
 // Board calls are under /api; each HDMI port's calls under /cecN/api (N from 0).
 const base = location.pathname.replace(/\/$/, "");
 const PORT_ID = /^cec\d+$/;
-const BOARD = ["/api/ports", "/api/pair", "/api/phones"];
+const BOARD = ["/api/ports", "/api/pair", "/api/phones", "/api/bluetooth-name"];
 const KINDS = { tv: "TV", audio_system: "Receiver", playback: "Player", recorder: "Recorder", tuner: "Tuner" };
 let port = "", board = null, snap = null, portCfg = null, boardCfg = null, events = null;
 
@@ -171,7 +172,8 @@ function renderBoard() {
   $("tabs").hidden = board.ports.length < 2;
   $("tabs").innerHTML = board.ports.map((p) => `<button role="tab" aria-selected="${p.id === port}" onclick="pick('${esc(p.id)}')">HDMI ${p.hdmi} · ${esc(!p.enabled ? "disabled" : p.tv || "no device")}</button>`).join("");
   const left = board.pairing_secs_left;
-  const visible = boardCfg?.bluetooth.name || board.name;
+  const visible = board.bluetooth_name || board.name;
+  $("bluetoothName").textContent = board.bluetooth_name || "Unknown";
   $("pairing").textContent = left ? `Visible as "${visible}" for ${left}s: pick it in the phone's Bluetooth settings.` : "Hidden. Paired phones can still connect.";
   $("pairButton").textContent = left ? "Stop pairing" : "Pair new phone";
   const keysPort = board.ports.find((p) => p.hdmi === board.keys_port);
@@ -268,9 +270,6 @@ async function loadBoard() {
   try { boardCfg = await call("/api/config", {}, true); } catch (e) { return fail(e); }
   $("gatewayName").value = boardCfg.name;
   $("nameHint").textContent = `In the TV's input list (first 14 characters), Home Assistant and other apps. HDMI 2 and up add "HDMI N".`;
-  $("bluetoothName").value = boardCfg.bluetooth.name;
-  $("bluetoothName").disabled = board?.bt_name_env;
-  $("btHint").textContent = board?.bt_name_env ? "Set by BT_NAME." : "Name phones see. With bluetooth-to-speaker on this host, set it there. Empty: the host's name.";
   $("deviceType").value = boardCfg.cec.device_type;
   $("keys").value = boardCfg.hid.enabled ? boardCfg.hid.target : "off";
 }
@@ -280,7 +279,6 @@ function saveBoard(settings) {
   const cfg = structuredClone(boardCfg), keys = $("keys").value;
   if (settings) {
     cfg.name = $("gatewayName").value;
-    cfg.bluetooth.name = $("bluetoothName").value;
     cfg.cec.device_type = $("deviceType").value;
   }
   cfg.hid.enabled = keys !== "off";
@@ -296,6 +294,11 @@ async function loadPhones() {
       ${p.connected ? `<span class="badge on">connected</span>${a(p, "disconnect", "Disconnect")}` : a(p, "connect", "Connect")}${a(p, "remove", "&#x2715;", "Remove")}</div>`)).join("")
       || `<p class="muted">No paired phones yet.</p>`;
   } catch (e) { fail(e); }
+}
+
+function renameBluetooth() {
+  const name = prompt("Bluetooth name", board?.bluetooth_name || "");
+  if (name && name.trim()) post("/api/bluetooth-name", { name: name.trim() }).then(load, fail);
 }
 
 function phone(address, action) {
