@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.3
+
+- Fewer Home Assistant entities: "Unmute", "Active source" and "Rescan devices" are gone
+  (the source select shows the active source). Home Assistant removes them by itself.
+- On a board with several ports every port is named "<name> HDMI N", HDMI 1 too.
+- Devices without a CEC name are named Receiver, Player, TV, Recorder or Tuner, as on the
+  web page, not "audio system". Home Assistant shows the same as the model.
+
 ## 0.4.2
 
 - Diagnostics shows the events of every running HDMI port, also over plain HTTP on the LAN.
