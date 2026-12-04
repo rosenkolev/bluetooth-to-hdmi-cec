@@ -59,16 +59,25 @@ pub async fn run(app: Arc<App>) {
                 }
             };
             log::info!("phone keys from \"{name}\" ({})", path.display());
+            keyboard_event(&app, &name, true);
             open.lock().unwrap().insert(path.clone());
             let (app, open) = (app.clone(), open.clone());
             tokio::spawn(async move {
                 read(&app, stream).await;
                 log::info!("\"{name}\" disconnected");
+                keyboard_event(&app, &name, false);
                 open.lock().unwrap().remove(&path);
             });
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
+}
+
+/// A phone's keyboard connected or disconnected, as an event of the port that gets the keys.
+fn keyboard_event(app: &Arc<App>, name: &str, connected: bool) {
+    let value = serde_json::json!({ "phone": name, "connected": connected });
+    let event = peerlink::Event { kind: "phone_keyboard".into(), value: Some(value), ..Default::default() };
+    app.keys_port().emit(vec![event]);
 }
 
 fn has_remote_keys(device: &evdev::Device) -> bool {
@@ -96,6 +105,11 @@ async fn read(app: &Arc<App>, mut stream: evdev::EventStream) {
         if let EventSummary::Key(_, code, 1) = ev.destructure() {
             let app = &app.keys_port();
             if let Some(target) = target_for(app, code) {
+                // For the web UI's events and MQTT: what the phone sent and where it went. Not
+                // a `key` event of a device, so Home Assistant's device triggers stay the TV's.
+                log::info!("phone key {code:?} to {}", target.device);
+                let value = serde_json::json!({ "key": format!("{code:?}"), "to": target.device });
+                app.emit(vec![peerlink::Event { kind: "phone_key".into(), value: Some(value), ..Default::default() }]);
                 let mut cmd = Command::new(format!("hid-{}", crate::app::now_millis()), "phone", Action::Apply);
                 cmd.targets.push(target);
                 let reply = crate::command::execute(app, cmd).await;

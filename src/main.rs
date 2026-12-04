@@ -88,6 +88,7 @@ fn main() {
         let main = gateways[0].clone();
         tokio::spawn(hid::run(main.clone()));
         tokio::spawn(bluez::run(main.clone()));
+        tokio::spawn(bluez::watch_phones(main.clone()));
         tokio::spawn(bluez::share_host_id(gateways.clone()));
         tokio::spawn(web::run(gateways.clone(), main, data_dir, board.unreadable));
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal");

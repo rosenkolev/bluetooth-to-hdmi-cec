@@ -172,6 +172,21 @@ async fn session(app: &Arc<App>) -> zbus::Result<()> {
 
 /// The base of a bluetooth-to-speaker on this host (same machine id): it shares this host's
 /// BlueZ and owns pairing.
+/// bluetooth-to-speaker on this host has its pairing window open: its base topic.
+pub fn speaker_pairing(app: &Arc<App>) -> Option<String> {
+    let host = app.host_id.lock().unwrap().clone();
+    app.ports().iter().filter(|port| port.running()).find_map(|port| {
+        port.peers
+            .lock()
+            .unwrap()
+            .values()
+            .find(|p| {
+                p.online && p.pairing && p.info.app == "bluetooth-to-speaker" && !host.is_empty() && p.info.host == host
+            })
+            .map(|p| p.info.base.clone())
+    })
+}
+
 /// Peers are seen through the MQTT of every running port.
 fn speaker_on_this_host(app: &Arc<App>, host: &str) -> Option<String> {
     app.ports().iter().filter(|port| port.running()).find_map(|port| {
@@ -209,6 +224,8 @@ pub struct Phone {
     pub address: String,
     pub name: String,
     pub connected: bool,
+    /// The phone had its keyboard app (HID) when it paired: BlueZ accepts its keys.
+    pub keyboard: bool,
     #[serde(skip)]
     path: String,
 }
@@ -241,6 +258,10 @@ pub async fn phones() -> Vec<Phone> {
             address: text(d, "Address").to_lowercase(),
             name: Some(text(d, "Alias")).filter(|n| !n.is_empty()).unwrap_or_else(|| text(d, "Address")),
             connected: flag(d, "Connected"),
+            keyboard: d
+                .get("UUIDs")
+                .and_then(|v| <Vec<String>>::try_from(v.clone()).ok())
+                .is_some_and(|u| u.iter().any(|u| u.starts_with("00001124-"))),
             path: path.to_string(),
         })
         .collect();
@@ -272,7 +293,13 @@ pub async fn phone_action(app: &App, address: &str, action: &str) -> zbus::Resul
 }
 
 /// Close the pairing window before its time.
-pub async fn stop_pairing(app: &App) {
+pub async fn stop_pairing(app: &Arc<App>) {
+    if let Some(base) = speaker_pairing(app) {
+        let client = app.keys_port().mqtt.lock().unwrap().clone();
+        if let Some(client) = client {
+            let _ = client.publish(format!("{base}/cmd/pair_cancel"), rumqttc::QoS::AtLeastOnce, false, "").await;
+        }
+    }
     app.pair_gen.fetch_add(1, Ordering::Relaxed);
     if let Ok(conn) = Connection::system().await {
         let adapter = format!("/org/bluez/{}", app.cfg().bluetooth.adapter);
@@ -330,6 +357,42 @@ async fn get_prop(conn: &Connection, path: &str, iface: &str, name: &str) -> Opt
         .await
         .ok()?;
     reply.body().deserialize::<OwnedVariant>().ok()
+}
+
+/// Phones connecting and disconnecting (any profile: audio, keyboard), as `phone` events
+/// of the port that gets the keys. From BlueZ's signals, so nothing is polled.
+pub async fn watch_phones(app: Arc<App>) {
+    loop {
+        if let Err(e) = watch(&app).await {
+            log::debug!("bluez phones: {e}");
+        }
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+}
+
+async fn watch(app: &Arc<App>) -> zbus::Result<()> {
+    use futures_util::StreamExt;
+    let conn = Connection::system().await?;
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender("org.bluez")
+        .interface("org.freedesktop.DBus.Properties")
+        .member("PropertiesChanged")
+        .add_arg("org.bluez.Device1")
+        .build()?;
+    let mut stream = zbus::MessageStream::for_match_rule(rule, &conn, std::num::NonZeroUsize::new(64)).await?;
+    while let Some(msg) = stream.next().await {
+        let msg = msg?;
+        type Changed = (String, std::collections::HashMap<String, OwnedVariant>, Vec<String>);
+        let Ok((_, changed, _)) = msg.body().deserialize::<Changed>() else { continue };
+        let Some(connected) = changed.get("Connected").and_then(|v| bool::try_from(v.clone()).ok()) else { continue };
+        let path = msg.header().path().map(|p| p.to_string()).unwrap_or_default();
+        let Some(phone) = phones().await.into_iter().find(|p| p.path == path) else { continue };
+        log::info!("phone \"{}\" {}", phone.name, if connected { "connected" } else { "disconnected" });
+        let value = serde_json::json!({ "phone": phone.name, "connected": connected });
+        app.keys_port().emit(vec![peerlink::Event { kind: "phone".into(), value: Some(value), ..Default::default() }]);
+    }
+    Ok(())
 }
 
 /// The adapter's Bluetooth name. It belongs to the adapter (BlueZ keeps it), so

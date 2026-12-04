@@ -113,6 +113,8 @@ async fn ports(State(board): State<Arc<Board>>) -> Json<serde_json::Value> {
         "version": crate::VERSION,
         "ports": ports,
         "pairing_secs_left": pairing.saturating_sub(crate::app::now()),
+        // bluetooth-to-speaker on this host pairs: its window, without a countdown.
+        "speaker_pairing": crate::bluez::speaker_pairing(main).is_some(),
         "keys_port": main.keys_port().hdmi + 1,
         "mqtt": { "enabled": cfg.mqtt.enabled, "broker": live.mqtt_broker.lock().unwrap().clone() },
         "bluetooth_adapter": cfg.bluetooth.adapter,
@@ -231,7 +233,9 @@ const UI_HEADER: &str = "x-web-ui";
 ///   sends a custom header to another site only after a CORS preflight, which this server
 ///   never answers) and comes from the app's own page: `Sec-Fetch-Site: same-origin`, or,
 ///   in browsers without it, an `Origin` equal to the host. The event stream cannot carry
-///   headers, so it needs `Sec-Fetch-Site: same-origin`. Reads are checked too.
+///   headers: it is refused when `Sec-Fetch-Site` names another site. Browsers send that
+///   header only to HTTPS and localhost, so on a LAN address over HTTP it is missing; another
+///   site still cannot read the stream (no CORS). Reads are checked too.
 /// - Home Assistant ingress: only requests from the ingress proxy's address, and only when
 ///   running as a Home Assistant app. The web UI rules above still apply.
 /// - Host header: an IP address, `localhost`, `*.local` or `http.allowed_hosts`, so a web
@@ -247,7 +251,7 @@ fn check(r: &Incoming, peer: Option<IpAddr>, a: &Access) -> Result<Option<IpAddr
     if api {
         let site = text("sec-fetch-site");
         let events = r.method == Method::GET && r.path.ends_with("/api/events");
-        let from_ui = if events { site == Some("same-origin") } else { text(UI_HEADER) == Some("1") };
+        let from_ui = if events { site.is_none_or(|s| s == "same-origin") } else { text(UI_HEADER) == Some("1") };
         if !from_ui {
             return Err((StatusCode::FORBIDDEN, "this API serves the web UI only; use MQTT"));
         }
@@ -546,7 +550,10 @@ mod tests {
             assert_eq!(run(Method::GET, path, None, &plain, lan, ""), Err(StatusCode::FORBIDDEN));
         }
         let no_site = headers(&[("host", "192.168.1.20:8781"), ("x-web-ui", "1")]);
-        assert_eq!(run(Method::GET, "/api/events", None, &no_site, lan, ""), Err(StatusCode::FORBIDDEN));
+        // Plain HTTP on a LAN address: browsers send no Sec-Fetch-Site; another site is refused.
+        assert!(run(Method::GET, "/api/events", None, &no_site, lan, "").is_ok());
+        let other = headers(&[("host", "192.168.1.20:8781"), ("sec-fetch-site", "cross-site")]);
+        assert_eq!(run(Method::GET, "/api/events", None, &other, lan, ""), Err(StatusCode::FORBIDDEN));
         assert_eq!(run(Method::GET, "/api/ports", None, &ui("pi.local"), [172, 30, 32, 2], ""), Ok(()));
         // Same origin only: another site, a sibling host, a typed address, a foreign Origin.
         for site in ["cross-site", "same-site", "none"] {

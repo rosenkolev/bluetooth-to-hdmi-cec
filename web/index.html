@@ -102,7 +102,7 @@ const base = location.pathname.replace(/\/$/, "");
 const PORT_ID = /^cec\d+$/;
 const BOARD = ["/api/ports", "/api/pair", "/api/phones", "/api/bluetooth-name"];
 const KINDS = { tv: "TV", audio_system: "Receiver", playback: "Player", recorder: "Recorder", tuner: "Tuner" };
-let port = "", board = null, snap = null, portCfg = null, boardCfg = null, events = null;
+let port = "", board = null, snap = null, portCfg = null, boardCfg = null;
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const $ = (id) => document.getElementById(id);
@@ -136,14 +136,24 @@ function pick(id) {
   if (!PORT_ID.test(id)) return;
   port = id;
   if (location.hash !== "#" + id) history.replaceState(null, "", "#" + id);
-  $("log").innerHTML = "";
-  if (events) events.close();
-  events = new EventSource(url("/api/events") + (token() ? "?token=" + encodeURIComponent(token()) : ""));
-  events.onmessage = (m) => {
-    $("log").insertAdjacentHTML("afterbegin", `<div>${new Date().toLocaleTimeString()} ${esc(m.data)}</div>`);
-    soon();
-  };
   load();
+}
+
+// Events of every running port (and the phones), newest first, each with its port.
+const streams = {};
+function listen() {
+  for (const p of board?.ports || []) {
+    if (!p.started || streams[p.id]) continue;
+    const s = new EventSource(base + "/" + p.id + "/api/events" + (token() ? "?token=" + encodeURIComponent(token()) : ""));
+    s.onmessage = (m) => {
+      $("log").insertAdjacentHTML("afterbegin", `<div>${new Date().toLocaleTimeString()} HDMI ${p.hdmi} ${esc(m.data)}</div>`);
+      soon();
+    };
+    streams[p.id] = s;
+  }
+  for (const id of Object.keys(streams)) {
+    if (!board.ports.some((p) => p.id === id && p.started)) { streams[id].close(); delete streams[id]; }
+  }
 }
 
 // Events come in bursts (a held volume key): one reload for the burst.
@@ -164,6 +174,7 @@ async function load() {
   } catch (e) { return fail(e); }
   renderBoard();
   renderPort();
+  listen();
 }
 
 function renderBoard() {
@@ -174,8 +185,9 @@ function renderBoard() {
   const left = board.pairing_secs_left;
   const visible = board.bluetooth_name || board.name;
   $("bluetoothName").textContent = board.bluetooth_name || "Unknown";
-  $("pairing").textContent = left ? `Visible as "${visible}" for ${left}s: pick it in the phone's Bluetooth settings.` : "Hidden. Paired phones can still connect.";
-  $("pairButton").textContent = left ? "Stop pairing" : "Pair new phone";
+  const open = left || board.speaker_pairing;
+  $("pairing").textContent = open ? `Visible as "${visible}"${left ? ` for ${left}s` : ""}: pick it in the phone's Bluetooth settings.` : "Hidden. Paired phones can still connect.";
+  $("pairButton").textContent = open ? "Stop pairing" : "Pair new phone";
   const keysPort = board.ports.find((p) => p.hdmi === board.keys_port);
   const tv = `${keysPort?.tv || "TV"} (HDMI ${board.keys_port})`;
   const keys = $("keys"), value = keys.value;
@@ -290,7 +302,9 @@ async function loadPhones() {
   try {
     const list = await call("/api/phones");
     const a = (p, action, text, label = text) => `<button class="big" onclick="phone('${esc(p.address)}', '${action}')" aria-label="${label}">${text}</button>`;
-    $("phones").innerHTML = list.map((p) => item(p.name, p.address.toUpperCase(), "", false, `<div class="row">
+    // Without the keyboard profile BlueZ refuses the phone's keys ("unknown device").
+    const about = (p) => p.address.toUpperCase() + (p.keyboard ? " · keyboard" : " · no keyboard: forget it on the phone and pair again from the keyboard app");
+    $("phones").innerHTML = list.map((p) => item(p.name, about(p), "", false, `<div class="row">
       ${p.connected ? `<span class="badge on">connected</span>${a(p, "disconnect", "Disconnect")}` : a(p, "connect", "Connect")}${a(p, "remove", "&#x2715;", "Remove")}</div>`)).join("")
       || `<p class="muted">No paired phones yet.</p>`;
   } catch (e) { fail(e); }
@@ -307,7 +321,9 @@ function phone(address, action) {
 }
 
 function pair() {
-  post(board?.pairing_secs_left ? "/api/pair/cancel" : "/api/pair").then(load, fail);
+  const open = board?.pairing_secs_left || board?.speaker_pairing;
+  // The speaker's state comes back over MQTT a moment later.
+  post(open ? "/api/pair/cancel" : "/api/pair").then(() => { load(); setTimeout(load, 1500); }, fail);
 }
 
 // Links from other apps point at a port: /#cec1.

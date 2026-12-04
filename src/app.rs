@@ -45,6 +45,8 @@ impl Problem {
 pub struct Peer {
     pub info: peerlink::Info,
     pub online: bool,
+    /// bluetooth-to-speaker's pairing window is open (from its state).
+    pub pairing: bool,
 }
 
 /// One gateway per HDMI port: its own CEC adapter, catalog, sessions, MQTT entities and data folder.
