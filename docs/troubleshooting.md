@@ -49,9 +49,27 @@ driver supports it).
 
 - The phone must be paired (**Pair a phone**) and use an app that acts as a Bluetooth
   keyboard or remote.
+- Pair from inside that app, not from the phone's Bluetooth settings: only then does the
+  phone offer its keyboard. The page shows "no keyboard" next to a phone paired without it;
+  forget it on both sides and pair again from the app.
 - The host's BlueZ input plugin must be on: `/etc/bluetooth/input.conf`, and for BLE
   keyboards `UserspaceHID=true`.
 - Docker: mount `/dev/input` and add `device_cgroup_rules: ["c 13:* rmw"]`.
+
+## The phone sees the board but cannot connect or pair
+
+- **The phone forgot the board, the board did not forget the phone.** The phone then
+  connects and drops at once. Press **Pair new phone** and try again from the phone: after
+  two such drops in the pairing window, the board removes its old pairing and the phone
+  pairs fresh.
+- **The Bluetooth controller stopped taking connections.** Some controllers (Realtek, for
+  example on the Radxa ROCK 5B) do this after a while; the kernel log shows
+  `hci0: command 0x2042 tx timeout`. **Pair new phone** switches the adapter off and on
+  first (only when no phone is connected), which brings it back.
+- **Home Assistant's Bluetooth integration uses the same adapter.** Its constant scanning
+  is what usually stalls such controllers. Give Home Assistant its own adapter (an ESPHome
+  Bluetooth proxy or a USB dongle) and disable the shared one in **Settings > Devices &
+  services > Bluetooth**.
 
 ## No Home Assistant entities
 

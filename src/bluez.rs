@@ -327,6 +327,18 @@ async fn pair(app: Arc<App>, conn: Connection, is_default: bool, host: String) {
     let window = app.pair_gen.fetch_add(1, Ordering::Relaxed) + 1;
     app.pairing_until.store(now() + cfg.bluetooth.pairing_window_secs, Ordering::Relaxed);
     app.notify();
+    // Some controllers (Realtek) stop taking new connections after a while, while they still
+    // look fine. Switching the adapter off and on brings them back. Only with no phone
+    // connected, so no keys or audio are cut.
+    if !phones().await.iter().any(|p| p.connected) {
+        log::info!("pairing: restarting the Bluetooth adapter first");
+        let _ = set_prop(conn, &adapter, "Powered", false).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if let Err(e) = set_prop(conn, &adapter, "Powered", true).await {
+            log::warn!("pairing: switching {adapter} on: {e}");
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
     for (prop, on) in [("Pairable", true), ("Discoverable", true)] {
         if let Err(e) = set_prop(conn, &adapter, prop, on).await {
             log::warn!("pairing: {adapter} {prop}: {e}");
@@ -381,6 +393,8 @@ async fn watch(app: &Arc<App>) -> zbus::Result<()> {
         .add_arg("org.bluez.Device1")
         .build()?;
     let mut stream = zbus::MessageStream::for_match_rule(rule, &conn, std::num::NonZeroUsize::new(64)).await?;
+    let mut connected_at = std::collections::HashMap::new();
+    let mut quick_drops = std::collections::HashMap::<String, u32>::new();
     while let Some(msg) = stream.next().await {
         let msg = msg?;
         type Changed = (String, std::collections::HashMap<String, OwnedVariant>, Vec<String>);
@@ -389,6 +403,28 @@ async fn watch(app: &Arc<App>) -> zbus::Result<()> {
         let path = msg.header().path().map(|p| p.to_string()).unwrap_or_default();
         let Some(phone) = phones().await.into_iter().find(|p| p.path == path) else { continue };
         log::info!("phone \"{}\" {}", phone.name, if connected { "connected" } else { "disconnected" });
+        if connected {
+            connected_at.insert(path.clone(), std::time::Instant::now());
+        } else {
+            // A paired phone that forgot us connects and drops at once, again and again: its
+            // new pairing never starts while we keep the old one. Twice in our own pairing
+            // window: remove ours (bluetooth-to-speaker does the same in its window).
+            let quick = connected_at.remove(&path).is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+            if quick && app.pairing_until.load(Ordering::Relaxed) > now() {
+                let drops = quick_drops.entry(path.clone()).or_default();
+                *drops += 1;
+                if *drops >= 2 {
+                    quick_drops.remove(&path);
+                    log::info!("phone \"{}\" drops at once: it forgot this board; removing the old pairing", phone.name);
+                    let adapter = format!("/org/bluez/{}", app.cfg().bluetooth.adapter);
+                    if let Ok(dev) = zbus::ObjectPath::try_from(path.as_str()) {
+                        if let Err(e) = call(&conn, &adapter, "org.bluez.Adapter1", "RemoveDevice", &(dev,)).await {
+                            log::warn!("remove {}: {e}", phone.name);
+                        }
+                    }
+                }
+            }
+        }
         let value = serde_json::json!({ "phone": phone.name, "connected": connected });
         app.keys_port().emit(vec![peerlink::Event { kind: "phone".into(), value: Some(value), ..Default::default() }]);
     }
