@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.4
+
+- **Pair new phone** switches the Bluetooth adapter off and on first when no phone is
+  connected: some controllers (Realtek) stop taking connections while they look fine.
+- A phone that forgot the board connects and drops at once; after two such drops in the
+  pairing window the board removes its old pairing, so the phone pairs fresh.
+
 ## 0.4.3
 
 - Fewer Home Assistant entities: "Unmute", "Active source" and "Rescan devices" are gone

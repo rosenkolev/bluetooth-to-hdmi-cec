@@ -1,6 +1,6 @@
 # Home Assistant app. The version is set by the release workflow.
 name: Bluetooth to HDMI-CEC
-version: "0.4.3"
+version: "0.4.4"
 slug: bluetooth_to_hdmi_cec
 description: Control the TV and receiver over HDMI-CEC from Home Assistant, phones and bluetooth-to-speaker
 url: https://github.com/rosenkolev/bluetooth-to-hdmi-cec
