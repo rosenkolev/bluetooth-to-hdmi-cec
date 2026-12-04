@@ -228,10 +228,10 @@ impl App {
         self.ports().iter().for_each(|a| a.clear_problem(id));
     }
 
-    /// This port's name: the gateway name, plus " HDMI N" from HDMI 2 on.
+    /// This port's name: the gateway name, plus " HDMI N" when the board has more than one port.
     pub fn name(&self) -> String {
         let name = self.cfg().name.clone();
-        if self.hdmi == 0 {
+        if self.hdmi == 0 && self.board.get().is_none_or(|b| b.len() < 2) {
             name
         } else {
             format!("{name} HDMI {}", self.hdmi + 1)

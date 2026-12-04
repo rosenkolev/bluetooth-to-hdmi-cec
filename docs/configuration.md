@@ -31,7 +31,7 @@ Environment values win over `config.json` and are never written to it.
 
 | Variable | Meaning |
 | --- | --- |
-| `CEC_NAME` | Gateway name on the first start: in Home Assistant, other apps and (first 14 characters) the TV's input list; HDMI 2 and up add " HDMI N". Default: the board model, for example "Raspberry Pi 4 Model B". |
+| `CEC_NAME` | Gateway name on the first start: in Home Assistant, other apps and (first 14 characters) the TV's input list; with several ports, Home Assistant and other apps add " HDMI N". Default: the board model, for example "Raspberry Pi 4 Model B". |
 | `WEB_PASSWORD` | Password for the web UI. Empty: none. As a Home Assistant app, the `web_password` option; the sidebar page never asks for it. |
 | `GATEWAY_ID` | Fixed id of the first port (`cec0`, at least 8 characters). Keeps the Home Assistant entities after a reinstall with an empty data folder. |
 | `ADVERTISE_IP` | LAN address of the host, for the link other apps show. Default: the address the web UI was last opened with (on a Docker bridge network the container's own address is not reachable). |

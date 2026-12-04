@@ -473,7 +473,7 @@ fn discovery(app: &App, catalog: &peerlink::Devices, prefix: &str, key_buttons: 
                 "identifiers": [format!("{node}_{}", d.id)],
                 "name": d.name,
                 "manufacturer": d.vendor.clone().unwrap_or_else(|| "HDMI-CEC".into()),
-                "model": d.kind,
+                "model": crate::cec::msg::kind_label(&d.kind),
                 "via_device": node,
             })
         };
@@ -574,7 +574,6 @@ fn discovery(app: &App, catalog: &peerlink::Devices, prefix: &str, key_buttons: 
                 ("up", "Volume up", "mdi:volume-plus"),
                 ("down", "Volume down", "mdi:volume-minus"),
                 ("mute", "Mute", "mdi:volume-mute"),
-                ("unmute", "Unmute", "mdi:volume-high"),
             ] {
                 entity(
                     "button",
@@ -606,24 +605,6 @@ fn discovery(app: &App, catalog: &peerlink::Devices, prefix: &str, key_buttons: 
             );
         }
         if d.id == BUS {
-            entity(
-                "button",
-                "rescan",
-                "Rescan devices",
-                json!({ "command_topic": cmd("rescan"), "entity_category": "diagnostic", "icon": "mdi:refresh" }),
-            );
-            let names: serde_json::Map<String, Value> =
-                c.source.iter().flat_map(|o| &o.options).map(|o| (o.id.clone(), json!(o.name))).collect();
-            entity(
-                "sensor",
-                "active_source",
-                "Active source",
-                json!({
-                    "state_topic": state,
-                    "value_template": format!("{{{{ {}.get(value_json.bus.source, value_json.bus.source) }}}}", Value::Object(names)),
-                    "icon": "mdi:video-input-hdmi",
-                }),
-            );
             entity(
                 "binary_sensor",
                 "problem",

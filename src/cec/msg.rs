@@ -70,6 +70,18 @@ pub fn kind_of(la: u8) -> &'static str {
     }
 }
 
+/// A kind for people, as the web UI and Home Assistant show it.
+pub fn kind_label(kind: &str) -> &'static str {
+    match kind {
+        "tv" => "TV",
+        "recorder" => "Recorder",
+        "tuner" => "Tuner",
+        "playback" => "Player",
+        "audio_system" => "Receiver",
+        _ => "Device",
+    }
+}
+
 pub fn power_name(status: u8) -> &'static str {
     match status {
         POWER_ON => "on",

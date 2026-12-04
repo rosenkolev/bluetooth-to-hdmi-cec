@@ -281,7 +281,7 @@ function setPort(field, value) {
 async function loadBoard() {
   try { boardCfg = await call("/api/config", {}, true); } catch (e) { return fail(e); }
   $("gatewayName").value = boardCfg.name;
-  $("nameHint").textContent = `In the TV's input list (first 14 characters), Home Assistant and other apps. HDMI 2 and up add "HDMI N".`;
+  $("nameHint").textContent = `In the TV's input list (first 14 characters), Home Assistant and other apps. With several ports, Home Assistant adds "HDMI N".`;
   $("deviceType").value = boardCfg.cec.device_type;
   $("keys").value = boardCfg.hid.enabled ? boardCfg.hid.target : "off";
 }

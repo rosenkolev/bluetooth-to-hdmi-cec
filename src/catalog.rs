@@ -124,7 +124,17 @@ impl Model {
     pub fn load(path: &std::path::Path) -> Model {
         let saved: Saved = crate::store::load(path).ok().flatten().unwrap_or_default();
         Model {
-            devices: saved.devices.into_iter().map(|d| (d.id.clone(), d)).collect(),
+            devices: saved
+                .devices
+                .into_iter()
+                .map(|mut d| {
+                    // Before 0.4.3 a device without a name was called after its kind ("audio system").
+                    if d.osd_name == d.kind.replace('_', " ") {
+                        d.osd_name = kind_label(&d.kind).into();
+                    }
+                    (d.id.clone(), d)
+                })
+                .collect(),
             learned: saved.learned,
             phys_substituted: false,
             own_phys: PHYS_INVALID,
@@ -184,7 +194,7 @@ impl Model {
             dev.vendor = vendor;
             dev.fingerprint = fingerprint;
         } else if dev.fingerprint.is_empty() {
-            dev.osd_name = kind.replace('_', " ");
+            dev.osd_name = kind_label(&kind).into();
             dev.fingerprint = fingerprint;
         }
         dev.phys = f.phys.or(dev.phys);
