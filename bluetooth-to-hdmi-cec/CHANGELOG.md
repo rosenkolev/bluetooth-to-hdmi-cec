@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.2
+
+- Diagnostics shows the events of every running HDMI port, also over plain HTTP on the LAN.
+- Phone events: keyboard connected or disconnected, keys sent and where they went, phone
+  connected or disconnected.
+- Phones show whether their keyboard is paired.
+- **Stop pairing** also when bluetooth-to-speaker opened the pairing window.
+
 ## 0.4.1
 
 - The Bluetooth name is the adapter's: the web UI shows it with a **Change** button, and
