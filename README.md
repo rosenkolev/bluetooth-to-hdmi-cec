@@ -47,9 +47,11 @@ docker compose up -d
 Open `http://<board>:8781`. For Home Assistant and the link with bluetooth-to-speaker, set
 `MQTT_HOST` in the compose file. `WEB_PASSWORD` protects the page.
 
-### CasaOS and Docker Apps
+### Docker Apps
 
-The app is in the [rosenkolev app store](https://github.com/rosenkolev/app-store).
+The app is in the app store [rosenkolev/docker-apps-store](https://github.com/rosenkolev/docker-apps-store):
+in Home Assistant, **Settings > Devices & services > Docker Apps > Add app store repository**,
+`https://github.com/rosenkolev/docker-apps-store`, format **Docker Apps**.
 
 ## With bluetooth-to-speaker on the same host
 
